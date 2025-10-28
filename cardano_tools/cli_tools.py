@@ -15,7 +15,7 @@ import requests
 # Cardano-Tools components
 from . import utils
 
-LATEST_SUPPORTED_NODE_VERSION = "1.32.1"
+LATEST_SUPPORTED_CLI_VERSION = "10.4.0.0"
 
 
 class NodeCLIError(Exception):
@@ -59,7 +59,7 @@ class NodeCLI:
 
     def check_node_version(self):
         res = self.run_cli(f"{self.cli} --version")
-        if res.stdout.split(" ")[1] != LATEST_SUPPORTED_NODE_VERSION:
+        if res.stdout.split(" ")[1] != LATEST_SUPPORTED_CLI_VERSION:
             self.logger.warning(f"Unsupported cardano-node version.")
 
     def run_cli(self, cmd):
@@ -328,13 +328,13 @@ class NodeCLI:
         params_filepath = os.path.join(self.working_dir, "params.json")
         self.save_protocol_parameters(params_filepath)
         result = self.run_cli(
-            f"{self.cli} transaction calculate-min-fee "
+            f"{self.cli} latest transaction calculate-min-fee "
             f"--tx-body-file {tx_draft} "
             f"--tx-in-count {tx_in_count} "
             f"--tx-out-count {tx_out_count} "
             f"--witness-count {witness_count} "
             f"--byron-witness-count {byron_witness_count} "
-            f"{self.network} --protocol-params-file {params_filepath}"
+            f"--protocol-params-file {params_filepath}"
         )
         min_fee = int(result.stdout.split()[0])
         return min_fee
@@ -458,8 +458,8 @@ class NodeCLI:
 
             # Build a transaction draft
             self.run_cli(
-                f"{self.cli} transaction build-raw{tx_in_str} "
-                f"--tx-out {addr}+0 --ttl 0 --fee 0 "
+                f"{self.cli} latest transaction build-raw{tx_in_str} "
+                f"--tx-out {addr}+0 --ttl {ttl} --fee 999999 "
                 f"--certificate-file {stake_cert_path} "
                 f"--out-file {tx_draft_file}"
             )
@@ -484,7 +484,7 @@ class NodeCLI:
         # Build the transaction.
         tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
         self.run_cli(
-            f"{self.cli} transaction build-raw{tx_in_str} "
+            f"{self.cli} latest transaction build-raw{tx_in_str} "
             f"--tx-out {addr}+{utxo_total - cost} "
             f"--ttl {ttl} --fee {min_fee} "
             f"--certificate-file {stake_cert_path} "
@@ -494,7 +494,7 @@ class NodeCLI:
         # Sign the transaction with both the payment and stake keys.
         tx_signed_file = Path(self.working_dir) / (tx_name + ".signed")
         self.run_cli(
-            f"{self.cli} transaction sign "
+            f"{self.cli} latest transaction sign "
             f"--tx-body-file {tx_raw_file} --signing-key-file {pmt_skey_file} "
             f"--signing-key-file {stake_skey_file} {self.network} "
             f"--out-file {tx_signed_file}"
@@ -1033,11 +1033,14 @@ class NodeCLI:
             tx_in_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
 
             # Build a transaction draft
-            self.run_cli(
-                f"{self.cli} transaction build-raw {self.era} {tx_in_str}"
-                f"--tx-out {payment_addr}+0 {pymt_args_zero} --ttl 0 --fee 0 "
+            result = self.run_cli(
+                f"{self.cli} latest latest transaction build-raw {tx_in_str}"
+                f"--tx-out {payment_addr}+0 {pymt_args_zero} --ttl {ttl} --fee 999999 "
                 f"--out-file {tx_draft_file} {cert_args}"
             )
+
+            if result.stderr:
+                raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
             # Calculate the minimum fee
             min_fee = self.calc_min_fee(
@@ -1091,11 +1094,14 @@ class NodeCLI:
 
         # Build the transaction to the blockchain.
         tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        self.run_cli(
-            f"{self.cli} transaction build-raw {self.era} {tx_in_str} "
+        result = self.run_cli(
+            f"{self.cli} latest transaction build-raw {tx_in_str} "
             f"{utxo_str} {pymt_args} --ttl {ttl} --fee {min_fee} "
             f"--out-file {tx_raw_file} {cert_args}"
         )
+
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
         # Delete the intermediate transaction files if specified.
         if cleanup:
@@ -1200,7 +1206,7 @@ class NodeCLI:
         tx_name = Path(tx_file).stem
         tx_signed_file = tx_name + ".signed"
         self.run_cli(
-            f"{self.cli} transaction sign-witness "
+            f"{self.cli} latest transaction sign-witness "
             f"--tx-body-file {tx_file} {witness_args}"
             f"--out-file {tx_signed_file}"
         )
@@ -1233,7 +1239,7 @@ class NodeCLI:
         tx_name = Path(tx_file).stem
         tx_signed_file = tx_name + ".signed"
         result = self.run_cli(
-            f"{self.cli} transaction sign "
+            f"{self.cli} latest transaction sign "
             f"--tx-body-file {tx_file} {signing_key_args} "
             f"{self.network} --out-file {tx_signed_file}"
         )
@@ -1264,15 +1270,14 @@ class NodeCLI:
 
         # Submit the transaction
         result = self.run_cli(
-            f"{self.cli} transaction submit " f"--tx-file {signed_tx_file} {self.network}"
+            f"{self.cli} latest transaction submit " f"--tx-file {signed_tx_file} {self.network}"
         )
 
-        if result.stderr:
+        if "txhash" not in result.stdout:
             raise NodeCLIError(f"Unable to submit transaction: {result.stderr}")
 
         # Get the transaction ID
-        result = self.run_cli(f"{self.cli} transaction txid --tx-file {signed_tx_file}")
-        txid = result.stdout.strip()
+        txid = json.loads(result.stdout)["txhash"]
 
         # Delete the transaction files if specified.
         if cleanup:
@@ -1797,11 +1802,14 @@ class NodeCLI:
             # If the address receiving the funds is also paying the TX fee.
             if payment_addr == receive_addr:
                 # Build a transaction draft
-                self.run_cli(
-                    f"{self.cli} transaction build-raw{tx_in_str} "
-                    f"--tx-out {receive_addr}+0 --ttl 0 --fee 0 "
+                result = self.run_cli(
+                    f"{self.cli} latest transaction build-raw{tx_in_str} "
+                    f"--tx-out {receive_addr}+0 --ttl {ttl} --fee 999999 "
                     f"--withdrawal {withdrawal_str} --out-file {tx_draft_file}"
                 )
+
+                if result.stderr:
+                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
                 # Calculate the minimum fee
                 min_fee = self.calc_min_fee(
@@ -1811,12 +1819,15 @@ class NodeCLI:
             # If another address is paying the TX fee.
             else:
                 # Build a transaction draft
-                self.run_cli(
-                    f"{self.cli} transaction build-raw{tx_in_str} "
+                result = self.run_cli(
+                    f"{self.cli} latest transaction build-raw{tx_in_str} "
                     f"--tx-out {receive_addr}+0 --tx-out {payment_addr}+0 "
-                    f"--ttl 0 --fee 0 --withdrawal {withdrawal_str} "
+                    f"--ttl {ttl} --fee 999999 --withdrawal {withdrawal_str} "
                     f"--out-file {tx_draft_file}"
                 )
+
+                if result.stderr:
+                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
                 # Calculate the minimum fee
                 min_fee = self.calc_min_fee(
@@ -1841,26 +1852,29 @@ class NodeCLI:
         tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
         if payment_addr == receive_addr:
             # If the address receiving the funds is also paying the TX fee.
-            self.run_cli(
-                f"{self.cli} transaction build-raw{tx_in_str} "
+            result = self.run_cli(
+                f"{self.cli} latest transaction build-raw{tx_in_str} "
                 f"--tx-out {receive_addr}+{utxo_total - min_fee + rewards} "
                 f"--ttl {ttl} --fee {min_fee} --withdrawal {withdrawal_str} "
                 f"--out-file {tx_raw_file}"
             )
         else:
             # If another address is paying the TX fee.
-            self.run_cli(
-                f"{self.cli} transaction build-raw{tx_in_str} "
+            result = self.run_cli(
+                f"{self.cli} latest transaction build-raw{tx_in_str} "
                 f"--tx-out {payment_addr}+{utxo_total - min_fee} "
                 f"--tx-out {receive_addr}+{rewards} "
                 f"--ttl {ttl} --fee {min_fee} --withdrawal {withdrawal_str} "
                 f"--out-file {tx_raw_file}"
             )
 
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
+
         # Sign the transaction with both the payment and stake keys.
         tx_signed_file = Path(self.working_dir) / (tx_name + ".signed")
         self.run_cli(
-            f"{self.cli} transaction sign "
+            f"{self.cli} latest transaction sign "
             f"--tx-body-file {tx_raw_file} --signing-key-file {payment_skey} "
             f"--signing-key-file {stake_skey} {self.network} "
             f"--out-file {tx_signed_file}"
@@ -2010,16 +2024,24 @@ class NodeCLI:
         for utxo in utxos:
             tx_in_str += f" --tx-in {utxo['TxHash']}#{utxo['TxIx']}"
 
+        # Determine the slot where the transaction will become invalid. Get the
+        # current slot number and add a buffer to it.
+        tip = self.get_tip()
+        ttl = tip + self.ttl_buffer
+
         # Build a transaction draft
         tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-        self.run_cli(
-            f"{self.cli} transaction build-raw{tx_in_str} "
-            f"--tx-out {to_addr}+0 "
-            f"--ttl 0 --fee 0 --out-file {tx_draft_file}"
+        result = self.run_cli(
+            f"{self.cli} latest transaction build-raw{tx_in_str} "
+            f"--tx-out {to_addr}+{bal} "
+            f"--ttl {ttl} --fee 999999 --out-file {tx_draft_file}"
         )
 
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
+
         # Calculate the minimum fee
-        min_fee = self.calc_min_fee(tx_draft_file, len(utxos), tx_out_count=2, witness_count=1)
+        min_fee = self.calc_min_fee(tx_draft_file, len(utxos), tx_out_count=1, witness_count=1)
 
         if min_fee > bal:
             raise NodeCLIError(
@@ -2031,18 +2053,16 @@ class NodeCLI:
             # Maybe this should fail more gracefully, but higher level logic
             # can also just catch the error and handle it.
 
-        # Determine the slot where the transaction will become invalid. Get the
-        # current slot number and add a buffer to it.
-        tip = self.get_tip()
-        ttl = tip + self.ttl_buffer
-
         # Build the transaction
         tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        self.run_cli(
-            f"{self.cli} transaction build-raw{tx_in_str} "
+        result = self.run_cli(
+            f"{self.cli} latest transaction build-raw{tx_in_str} "
             f"--tx-out {to_addr}+{(bal - min_fee):.0f} "
             f"--ttl {ttl} --fee {min_fee} --out-file {tx_raw_file}"
         )
+
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
         # Sign the transaction with the signing key
         tx_signed_file = self.sign_transaction(tx_raw_file, [key_file])
@@ -2122,7 +2142,9 @@ class NodeCLI:
         """
 
         # Submit the transaction
-        result = self.run_cli(f"{self.cli} transaction policyid " f" --script-file {script_path}")
+        result = self.run_cli(
+            f"{self.cli} latest transaction policyid " f" --script-file {script_path}"
+        )
         return result.stdout
 
     def _get_token_utxos(self, addr, policy_id, asset_names, quantities):
@@ -2353,11 +2375,15 @@ class NodeCLI:
 
         # Calculate the minimum transaction fee as it is right now with only the
         # minimum UTxOs needed for the tokens.
-        self.run_cli(
-            f"{self.cli} transaction build-raw {input_str}"
-            f"{output_str} --ttl 0 --fee 0 {meta_str} "
-            f"{self.era} --out-file {tx_draft_file}"
+        result = self.run_cli(
+            f"{self.cli} latest transaction build-raw {input_str}"
+            f"{output_str} --ttl {ttl} --fee 999999 {meta_str} "
+            f"--out-file {tx_draft_file}"
         )
+
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
+
         min_fee = self.calc_min_fee(
             tx_draft_file,
             input_str.count("--tx-in "),
@@ -2374,11 +2400,15 @@ class NodeCLI:
                 input_lovelace += int(utxo["Lovelace"])
                 input_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
 
-                self.run_cli(
-                    f"{self.cli} transaction build-raw {input_str}"
-                    f"{output_str} --ttl 0 --fee 0 {meta_str} "
-                    f"{self.era} --out-file {tx_draft_file}"
+                result = self.run_cli(
+                    f"{self.cli} latest transaction build-raw {input_str}"
+                    f"{output_str} --ttl {ttl} --fee 999999 {meta_str} "
+                    f"--out-file {tx_draft_file}"
                 )
+
+                if result.stderr:
+                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
+
                 min_fee = self.calc_min_fee(
                     tx_draft_file,
                     input_str.count("--tx-in "),
@@ -2397,12 +2427,16 @@ class NodeCLI:
                     input_lovelace - (min_fee + utxo_ret + utxo_out) > minMult * min_utxo
                     and output_str.count("--tx-out ") < 3
                 ):
-                    self.run_cli(
-                        f"{self.cli} transaction build-raw {input_str}"
+                    result = self.run_cli(
+                        f"{self.cli} latest transaction build-raw {input_str}"
                         f"{output_str} --tx-out {from_addr}+0 "
-                        f"--ttl 0 --fee 0 {meta_str} "
-                        f"{self.era} --out-file {tx_draft_file}"
+                        f"--ttl {ttl} --fee 999999 {meta_str} "
+                        f"--out-file {tx_draft_file}"
                     )
+
+                    if result.stderr:
+                        raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
+
                     min_fee = self.calc_min_fee(
                         tx_draft_file,
                         input_str.count("--tx-in "),
@@ -2447,13 +2481,16 @@ class NodeCLI:
             token_return_ada_str = f"--tx-out {from_addr}+{utxo_ret_ada}"
         tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
 
-        self.run_cli(
-            f"{self.cli} transaction build-raw {input_str}"
+        result = self.run_cli(
+            f"{self.cli} latest transaction build-raw {input_str}"
             f'--tx-out "{to_addr}+{utxo_out}{output_token_utxo_str}" '
             f"{token_return_utxo_str} {token_return_ada_str} "
-            f"--ttl {ttl} --fee {min_fee} {self.era} "
+            f"--ttl {ttl} --fee {min_fee} "
             f"--out-file {tx_raw_file}"
         )
+
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
         # Delete the intermediate transaction files if specified.
         if cleanup:
@@ -2600,13 +2637,16 @@ class NodeCLI:
             tx_in_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
 
             # Build a transaction draft with a single output.
-            self.run_cli(
-                f"{self.cli} transaction build-raw {tx_in_str}"
+            result = self.run_cli(
+                f"{self.cli} latest transaction build-raw {tx_in_str}"
                 f'--tx-out "{payment_addr}+{utxo_total}+{mint_str}" '
-                f"--ttl 0 --fee 0 "
+                f"--ttl {ttl} --fee 999999 "
                 f'--mint "{mint_str}" {script_str} {meta_str} '
-                f"{self.era} --out-file {tx_draft_file}"
+                f"--out-file {tx_draft_file}"
             )
+
+            if result.stderr:
+                raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
             # Calculate the minimum fee for the transaction with a single
             # minting output.
@@ -2626,13 +2666,17 @@ class NodeCLI:
             # if we need to add a second UTxO with the extra ADA.
             if utxo_total - (min_fee + utxo_out) > minMult * min_utxo:
                 # Create a draft transaction with an extra ADA only UTxO.
-                self.run_cli(
-                    f"{self.cli} transaction build-raw {tx_in_str}"
+                est_change = utxo_total - (min_fee + utxo_out)
+                result = self.run_cli(
+                    f"{self.cli} latest transaction build-raw {tx_in_str}"
                     f'--tx-out "{payment_addr}+{utxo_total}+{mint_str}" '
-                    f'--tx-out "{payment_addr}+0" --ttl 0 --fee 0 '
-                    f'--mint "{mint_str}" {script_str} {meta_str} '
-                    f"{self.era} --out-file {tx_draft_file}"
+                    f'--tx-out "{payment_addr}+{est_change}" --ttl {ttl} '
+                    f'--fee 999999 --mint "{mint_str}" {script_str} '
+                    f"{meta_str} --out-file {tx_draft_file}"
                 )
+
+                if result.stderr:
+                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
                 # Calculate the minimum fee for the transaction with an extra
                 # ADA only UTxO.
@@ -2671,13 +2715,16 @@ class NodeCLI:
         if utxo_ret_ada > 0:
             token_return_ada_str = f"--tx-out {payment_addr}+{utxo_ret_ada}"
         tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        self.run_cli(
-            f"{self.cli} transaction build-raw {tx_in_str}"
+        result = self.run_cli(
+            f"{self.cli} latest transaction build-raw {tx_in_str}"
             f'--tx-out "{payment_addr}+{utxo_out}+{mint_str}" '
             f"{token_return_ada_str} --ttl {ttl} --fee {min_fee} "
             f'--mint "{mint_str}" {script_str} {meta_str} '
-            f"{self.era} --out-file {tx_raw_file}"
+            f"--out-file {tx_raw_file}"
         )
+
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
         # Delete the intermediate transaction files if specified.
         if cleanup:
@@ -2796,12 +2843,14 @@ class NodeCLI:
         # right now with only the minimum UTxOs needed for the tokens.
         tx_name = datetime.now().strftime("tx_%Y-%m-%d_%Hh%Mm%Ss")
         tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-        self.run_cli(
-            f"{self.cli} transaction build-raw {input_str}"
+        result = self.run_cli(
+            f"{self.cli} latest transaction build-raw {input_str}"
             f'--tx-out "{payment_addr}+{input_lovelace}{token_utxo_str}" '
-            f'--ttl 0 --fee 0 --mint "{burn_str}" {script_str} {meta_str} '
-            f"{self.era} --out-file {tx_draft_file}"
+            f'--ttl {ttl} --fee 999999 --mint "{burn_str}" {script_str} {meta_str} '
+            f"--out-file {tx_draft_file}"
         )
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
         min_fee = self.calc_min_fee(
             tx_draft_file,
             utxo_count := input_str.count("--tx-in "),
@@ -2826,12 +2875,14 @@ class NodeCLI:
                 input_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
 
                 # Build a transaction draft
-                self.run_cli(
-                    f"{self.cli} transaction build-raw {input_str}"
+                result = self.run_cli(
+                    f"{self.cli} latest transaction build-raw {input_str}"
                     f'--tx-out "{payment_addr}+{input_lovelace}{token_utxo_str}" '
-                    f'--ttl 0 --fee 0 --mint "{burn_str}" {script_str} {meta_str} '
-                    f"{self.era} --out-file {tx_draft_file}"
+                    f'--ttl {ttl} --fee 999999 --mint "{burn_str}" {script_str} {meta_str} '
+                    f"--out-file {tx_draft_file}"
                 )
+                if result.stderr:
+                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
                 # Calculate the minimum fee
                 min_fee = self.calc_min_fee(
@@ -2859,12 +2910,14 @@ class NodeCLI:
             min_fee = utxo_amt
             utxo_amt = 0
         tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        self.run_cli(
-            f"{self.cli} transaction build-raw {input_str}"
+        result = self.run_cli(
+            f"{self.cli} latest transaction build-raw {input_str}"
             f'--tx-out "{payment_addr}+{utxo_amt}{token_utxo_str}" '
             f'--ttl {ttl} --fee {min_fee} --mint "{burn_str}" {script_str} {meta_str} '
-            f"{self.era} --out-file {tx_raw_file}"
+            f"--out-file {tx_raw_file}"
         )
+        if result.stderr:
+            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
 
         # Delete the intermediate transaction files if specified.
         if cleanup:
