@@ -15,7 +15,7 @@ import requests
 # Cardano-Tools components
 from . import utils
 
-LATEST_SUPPORTED_CLI_VERSION = "10.4.0.0"
+LATEST_SUPPORTED_CLI_VERSION = "10.11.0.0"
 
 
 class NodeCLIError(Exception):
@@ -192,7 +192,7 @@ class NodeCLI:
 
         # Generate stake key pair.
         self.run_cli(
-            f"{self.cli} stake-address key-gen "
+            f"{self.cli} latest stake-address key-gen "
             f"--verification-key-file {stake_vkey} "
             f"--signing-key-file {stake_skey}"
         )
@@ -207,7 +207,7 @@ class NodeCLI:
 
         # Create the staking address.
         self.run_cli(
-            f"{self.cli} stake-address build "
+            f"{self.cli} latest stake-address build "
             f"--stake-verification-key-file {stake_vkey} "
             f"--out-file {stake_addr} {self.network}"
         )
@@ -254,7 +254,7 @@ class NodeCLI:
 
         # Query the UTXOs for the given address (this will not get everything
         # for a given wallet that contains multiple addresses.)
-        result = self.run_cli(f"{self.cli} query utxo --address {addr} {self.network}")
+        result = self.run_cli(f"{self.cli} query utxo --output-text --address {addr} {self.network}")
         raw_utxos = result.stdout.split("\n")[2:]
 
         # Parse the UTXOs into a list of dict objects
@@ -336,7 +336,7 @@ class NodeCLI:
             f"--byron-witness-count {byron_witness_count} "
             f"--protocol-params-file {params_filepath}"
         )
-        min_fee = int(result.stdout.split()[0])
+        min_fee = json.loads(result.stdout)["fee"]
         return min_fee
 
     def send_payment(self, amt, to_addr, from_addr, key_file, offline=False, cleanup=True):
@@ -421,11 +421,13 @@ class NodeCLI:
         tx_name = datetime.now().strftime("reg_stake_key_%Y-%m-%d_%Hh%Mm%Ss")
 
         # Create a registration certificate
+        deposite_ada = 2
         key_file_path = Path(stake_vkey_file)
         stake_cert_path = key_file_path.parent / (key_file_path.stem + ".cert")
         self.run_cli(
-            f"{self.cli} stake-address registration-certificate "
+            f"{self.cli} latest stake-address registration-certificate "
             f"--stake-verification-key-file {stake_vkey_file} "
+            f"--key-reg-deposit-amt {deposite_ada * 1_000_000} "
             f"--out-file {stake_cert_path}"
         )
 
@@ -459,7 +461,7 @@ class NodeCLI:
             # Build a transaction draft
             self.run_cli(
                 f"{self.cli} latest transaction build-raw{tx_in_str} "
-                f"--tx-out {addr}+0 --ttl {ttl} --fee 999999 "
+                f"--tx-out {addr}+{utxo_total} --ttl {ttl} --fee 999999 "
                 f"--certificate-file {stake_cert_path} "
                 f"--out-file {tx_draft_file}"
             )
@@ -468,7 +470,7 @@ class NodeCLI:
             min_fee = self.calc_min_fee(tx_draft_file, utxo_count, tx_out_count=1, witness_count=2)
 
             # TX cost
-            cost = min_fee + self.get_protocol_parameters.get("stakeAddressDeposit")
+            cost = min_fee + self.protocol_parameters.get("stakeAddressDeposit")
             if utxo_total > cost:
                 break
 
@@ -546,7 +548,7 @@ class NodeCLI:
             f"--signing-key-file {kes_skey}"
         )
 
-        return (kes_vkey, kes_skey)
+        return (str(kes_vkey), str(kes_skey))
 
     def create_block_producing_keys(self, genesis_file, pool_name="pool", folder=None):
         """Create keys for a block-producing node.
@@ -621,7 +623,7 @@ class NodeCLI:
 
         # Get the pool ID and return it.
         result = self.run_cli(
-            f"{self.cli} stake-pool id " f"--cold-verification-key-file {cold_vkey}"
+            f"{self.cli} latest stake-pool id " f"--cold-verification-key-file {cold_vkey}"
         )
         pool_id = result.stdout
         self._dump_text_file(folder / (pool_name + ".id"), pool_id)
@@ -700,7 +702,7 @@ class NodeCLI:
         metadata_file_path = folder / f"{ticker}_metadata.json"
         self._dump_text_file(metadata_file_path, json.dumps(pool_metadata).strip())
         result = self.run_cli(
-            f"{self.cli} stake-pool metadata-hash " f"--pool-metadata-file {metadata_file_path}"
+            f"{self.cli} latest stake-pool metadata-hash " f"--pool-metadata-file {metadata_file_path}"
         )
         metadata_hash = result.stdout.strip()
         return metadata_hash
@@ -784,7 +786,7 @@ class NodeCLI:
                 metadata_file = folder / "metadata_file_download.json"
                 self._download_file(pool_metadata_url, metadata_file)
                 result = self.run_cli(
-                    f"{self.cli} stake-pool metadata-hash " f"--pool-metadata-file {metadata_file}"
+                    f"{self.cli} latest stake-pool metadata-hash " f"--pool-metadata-file {metadata_file}"
                 )
                 pool_metadata_hash = result.stdout.strip()
 
@@ -823,7 +825,7 @@ class NodeCLI:
         ts = datetime.now().strftime("tx_%Y-%m-%d_%Hh%Mm%Ss")
         pool_cert_path = folder / (pool_name + "_registration_" + ts + ".cert")
         result = self.run_cli(
-            f"{self.cli} stake-pool registration-certificate "
+            f"{self.cli} latest stake-pool registration-certificate "
             f"--cold-verification-key-file {pool_cold_vkey} "
             f"--vrf-verification-key-file {pool_vrf_key} "
             f"--pool-pledge {pool_pledge} "
@@ -868,7 +870,7 @@ class NodeCLI:
             key_path = Path(key_path)
             cert_path = key_path.parent / (key_path.stem + "_delegation_" + ts + ".cert")
             self.run_cli(
-                f"{self.cli} stake-address delegation-certificate "
+                f"{self.cli} latest stake-address stake-delegation-certificate "
                 f"--stake-verification-key-file {key_path} "
                 f"--cold-verification-key-file {pool_cold_vkey} "
                 f"--out-file {cert_path}"
@@ -933,7 +935,7 @@ class NodeCLI:
         ts = datetime.now().strftime("%Y-%m-%d_%Hh%Mm%Ss")
         pool_cert_path = folder / (pool_id + "_deregistration_" + ts + ".cert")
         result = self.run_cli(
-            f"{self.cli} stake-pool deregistration-certificate "
+            f"{self.cli} latest stake-pool deregistration-certificate "
             f"--cold-verification-key-file {cold_vkey} "
             f"--epoch {self.get_epoch() + remaining_epochs} "
             f"--out-file {pool_cert_path}"
@@ -1034,8 +1036,8 @@ class NodeCLI:
 
             # Build a transaction draft
             result = self.run_cli(
-                f"{self.cli} latest latest transaction build-raw {tx_in_str}"
-                f"--tx-out {payment_addr}+0 {pymt_args_zero} --ttl {ttl} --fee 999999 "
+                f"{self.cli} latest transaction build-raw {tx_in_str}"
+                f"--tx-out {payment_addr}+{utxo_total} {pymt_args_zero} --ttl {ttl} --fee 999999 "
                 f"--out-file {tx_draft_file} {cert_args}"
             )
 
@@ -1108,7 +1110,7 @@ class NodeCLI:
             self._cleanup_file(tx_draft_file)
 
         # Return the path to the raw transaction file.
-        return tx_raw_file
+        return str(tx_raw_file)
 
     def build_multisignature_scripts(
         self,
@@ -1597,6 +1599,7 @@ class NodeCLI:
         cold_skey,
         payment_skey,
         payment_addr,
+        folder=None,
         cleanup=False,
     ):
         """Retire a stake pool using the stake pool keys.
@@ -1675,7 +1678,7 @@ class NodeCLI:
             The stake pool id.
         """
         result = self.run_cli(
-            f"{self.cli} stake-pool id " f"--cold-verification-key-file {cold_vkey}"
+            f"{self.cli} latest stake-pool id " f"--cold-verification-key-file {cold_vkey}"
         )
         pool_id = result.stdout
         return pool_id
@@ -1959,7 +1962,7 @@ class NodeCLI:
         # Create the staking address
         addr_file = folder / (Path(itn_pub_key).stem + "_shelley_staking.addr")
         self.run_cli(
-            f"{self.cli} stake-address build "
+            f"{self.cli} latest stake-address build "
             f"--stake-verification-key-file {vkey_file} "
             f"--out-file {addr_file} {self.network}"
         )
