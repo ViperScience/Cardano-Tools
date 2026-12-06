@@ -1723,7 +1723,7 @@ class NodeCLI:
             f"--genesis {genesis_file} "
             f"--vrf-signing-key-file {pool_vrf_key} "
             f"--stake-pool-id {pool_id} "
-            f"{flag} "
+            f"{flag} --output-text"
         )
         schedule = result.stdout
         return schedule
