@@ -356,15 +356,21 @@ The [example scripts](https://gitlab.com/viper-staking/cardano-tools/-/tree/mast
 
 ## Contributing
 
-This repository uses [Poetry](https://python-poetry.org/) as the build system. To get started, clone the repository and install the dependencies.
+This repository uses [uv](https://docs.astral.sh/uv/) for environments, dependencies and builds, and [ruff](https://docs.astral.sh/ruff/) for linting and formatting. To get started, clone the repository and install the dependencies.
 
-    git clone https://gitlab.com/viper-staking/cardano-tools.git
+    git clone https://gitlab.com/viperscience/cardano-tools.git
     cd cardano-tools
-    poetry install
+    uv sync
 
-To run the unit tests with coverage reports use the following:
+Run the unit tests (they use a fake `cardano-cli`, no node required):
 
-    poetry run pytest --cov=cardano_tools/ --cov-report term-missing
+    uv run pytest --cov=cardano_tools --cov-report term-missing
+
+Lint, format and build:
+
+    uv run ruff check
+    uv run ruff format
+    uv build
 
 ## Contributors
 
