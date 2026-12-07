@@ -30,7 +30,7 @@ def bech32_verify_checksum(hrp: str, data: Iterable[int]) -> bool:
 def bech32_create_checksum(hrp: str, data: Iterable[int]) -> list[int]:
     """Compute the checksum values given HRP and data."""
     values = bech32_hrp_expand(hrp) + list(data)
-    polymod = bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ 1
+    polymod = bech32_polymod([*values, 0, 0, 0, 0, 0, 0]) ^ 1
     return [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
 
 

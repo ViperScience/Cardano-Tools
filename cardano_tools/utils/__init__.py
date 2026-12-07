@@ -1,22 +1,32 @@
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
 from .bech32 import bech32_decode, bech32_encode
 
 
-def minimum_utxo(params, assets=[]) -> int:
-    """Calculate the minimum UTxO value when assets are part of the
-    transaction.
+def minimum_utxo(params: dict[str, Any], assets: Iterable[str] | None = None) -> int:
+    """Estimate the minimum UTxO value (lovelace) of an output holding ``assets``.
+
+    This is the Alonzo-era formula applied with ``8 * utxoCostPerByte``; for
+    current protocol parameters it errs high. ``NodeCLI.calc_min_utxo`` gives the
+    exact value.
 
     Parameters
     ----------
     params : dict
         A dictionary of protocol parameters.
-    assets : list, optional
-        A list of assets in the format policyid.name.
+    assets : iterable of str, optional
+        Assets in the format policyid.name (hex name).
 
     Returns
     -------
     int
         The minimum transaction output (Lovelace).
     """
+
+    assets = list(assets or [])
 
     # Round the number of bytes to the minimum number of 8 byte words needed
     # to hold all the bytes.
@@ -49,7 +59,6 @@ def minimum_utxo(params, assets=[]) -> int:
 
     # The sum of the length of the ByteStrings representing distinct asset names
     sum_asset_name_lengths = sum([len(s.encode("utf-8")) for s in unique_names])
-    [s.encode("utf-8") for s in unique_names]
 
     # The size of the token bundle in 8-byte long words
     size_bytes = 6 + round_up_bytes_to_words(

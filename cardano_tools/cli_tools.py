@@ -413,8 +413,29 @@ class NodeCLI:
         return bool(data["exists"])
 
     def get_min_utxo(self) -> int:
-        """Get the minimum ADA-only UTxO size (lovelace)."""
+        """Approximate minimum ADA-only UTxO (lovelace), computed offline.
+
+        This errs high. Use :meth:`calc_min_utxo` for the exact value of a
+        specific output.
+        """
         return utils.minimum_utxo(self.get_protocol_parameters())
+
+    def calc_min_utxo(self, addr: str, tokens: dict[str, int] | None = None) -> int:
+        """Exact minimum lovelace for an output to ``addr`` holding ``tokens``.
+
+        ``tokens`` maps ``"<policy_id>.<asset_name_hex>"`` to quantities.
+        """
+        result = self._run(
+            self._era(
+                "transaction", "calculate-min-required-utxo",
+                "--protocol-params-file", self._protocol_params_file(),
+                "--tx-out", f"{addr}+{_value_str(0, tokens)}",
+            )
+        )  # fmt: skip
+        parts = result.stdout.split()
+        if len(parts) != 2 or parts[0] != "Coin" or not parts[1].isdigit():
+            raise NodeCLIError(result.args, result.returncode, f"Unparseable: {result.stdout}")
+        return int(parts[1])
 
     def tip(self) -> Tip:
         """Query the node's current tip."""

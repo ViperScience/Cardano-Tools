@@ -26,7 +26,7 @@ def test_bech32_encode(test_vectors):
 
 
 def test_bech32_decode(test_vectors):
-    hrp, payload = utils.bech32_decode(test_vectors[0])
+    _hrp, payload = utils.bech32_decode(test_vectors[0])
     hex_data = "".join(format(x, "02x") for x in payload)
     assert hex_data == test_vectors[1]
 

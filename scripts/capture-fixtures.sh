@@ -96,6 +96,24 @@ ADDR="$(cat "$OUT/address_build.stdout")"
     --tx-out "$ADDR+5000000" --invalid-hereafter 1000 --fee 0 --out-file "$TMP/tx.raw"
 capture transaction_calculate_min_fee latest transaction calculate-min-fee \
     --tx-body-file "$TMP/tx.raw" --protocol-params-file "$TMP/pp.json" --witness-count 1
+capture transaction_build_raw latest transaction build-raw \
+    --tx-in 0000000000000000000000000000000000000000000000000000000000000000#0 \
+    --tx-out "$ADDR+5000000" --invalid-hereafter 1000 --fee 200000 --out-file "$TMP/tx2.raw"
+capture transaction_sign latest transaction sign --tx-body-file "$TMP/tx2.raw" \
+    --signing-key-file "$TMP/pay.skey" "${NET[@]}" --out-file "$TMP/tx2.signed"
+capture transaction_txid latest transaction txid --tx-file "$TMP/tx2.signed" --output-json
+"$CLI" latest transaction witness --tx-body-file "$TMP/tx2.raw" \
+    --signing-key-file "$TMP/pay.skey" "${NET[@]}" --out-file "$TMP/pay.witness"
+capture transaction_assemble latest transaction assemble --tx-body-file "$TMP/tx2.raw" \
+    --witness-file "$TMP/pay.witness" --out-file "$TMP/tx2.assembled"
+capture node_key_gen_kes node key-gen-KES --verification-key-file "$TMP/kes.vkey" \
+    --signing-key-file "$TMP/kes.skey"
+capture stake_address_registration_certificate latest stake-address registration-certificate \
+    --stake-verification-key-file "$TMP/stake.vkey" --key-reg-deposit-amt 2000000 \
+    --out-file "$TMP/stake.cert"
+POLICY="$(cat "$OUT/transaction_policyid.stdout")"
+capture transaction_calculate_min_required_utxo latest transaction calculate-min-required-utxo \
+    --protocol-params-file "$TMP/pp.json" --tx-out "$ADDR+0 + 1 $POLICY.4e4654"
 capture error_build_raw_bad_txin latest transaction build-raw --tx-in nothex#0 \
     --tx-out "$ADDR+5000000" --invalid-hereafter 1000 --fee 0 --out-file "$TMP/bad.raw"
 

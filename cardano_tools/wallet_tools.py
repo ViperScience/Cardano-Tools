@@ -1,420 +1,274 @@
+"""Clients for cardano-wallet (HTTP API and CLI).
+
+All failures raise :class:`WalletError`. Request bodies (which may contain
+passphrases or mnemonics) are never logged or included in error messages.
+"""
+
+from __future__ import annotations
+
 import json
 import logging
-import shlex
+import os
 import subprocess
 import time
-from collections import namedtuple
+from collections.abc import Sequence
+from typing import Any
 
 import pexpect
 import requests
 
-# Cardano-Tools components
 from .utils import minimum_utxo
+
+PathLike = str | os.PathLike[str]
+
+#: Default timeout (seconds) for HTTP requests to the wallet server.
+DEFAULT_HTTP_TIMEOUT = 30.0
+# Alonzo-era per-word cost (coinsPerUTxOByte * 8 on mainnet); used only to
+# pre-fill a minimum ADA amount for token payments.
+_UTXO_COST_PER_WORD = 34482
 
 
 class WalletError(Exception):
-    pass
+    """A cardano-wallet request or command failed.
+
+    ``status_code`` is the HTTP status (None for CLI errors), ``code`` the
+    wallet's error code (e.g. ``"no_such_wallet"``) when it reports one.
+    """
+
+    def __init__(
+        self, message: str, status_code: int | None = None, code: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+
+
+def _bool(value: bool) -> str:
+    return "true" if value else "false"
 
 
 class WalletHTTP:
-    """While cardano-wallet provides 2 APIs, HTTP and CLI, the HTTP API has more features, so we
-    primarily support HTTP with this library. For full specifications on the use of these commands,
-    refer to the cardano-wallet HTTP API documentation: https://input-output-hk.github.io/cardano-wallet/api/edge/
+    """Client for the cardano-wallet HTTP API.
+
+    The HTTP API has more features than the CLI and is the recommended
+    interface. See https://cardano-foundation.github.io/cardano-wallet/api/edge/
     """
 
-    def __init__(self, wallet_server: str = "http://localhost", wallet_server_port: int = 8090):
+    def __init__(
+        self,
+        wallet_server: str = "http://localhost",
+        wallet_server_port: int = 8090,
+        timeout: float = DEFAULT_HTTP_TIMEOUT,
+    ) -> None:
         self.wallet_url = f"{wallet_server}:{wallet_server_port}/"
+        self.timeout = timeout
         self.logger = logging.getLogger(__name__)
 
-    def get_settings(self) -> dict:
-        """Returns wallet server settings"""
-        url = f"{self.wallet_url}v2/settings"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+    ) -> Any:
+        """Send a request; return the decoded JSON body (None if empty).
+
+        Raises WalletError on connection errors, timeouts and non-2xx statuses.
+        """
+        url = f"{self.wallet_url}v2/{path}"
+        self.logger.debug("%s %s params=%s", method, url, params)
+        headers = {"Accept": "application/json"}
+        try:
+            r = requests.request(
+                method, url, params=params, json=body, headers=headers, timeout=self.timeout
+            )
+        except requests.RequestException as exc:
+            raise WalletError(f"{method} {url} failed: {exc}") from exc
         if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+            code = message = None
+            try:
+                err = r.json()
+                code, message = err.get("code"), err.get("message")
+            except ValueError:
+                pass
+            raise WalletError(
+                f"{method} {url} -> HTTP {r.status_code}: {message or r.text[:300]}",
+                status_code=r.status_code,
+                code=code,
+            )
+        if not r.content:
+            return None
+        return r.json()
+
+    # ---- settings / network ---------------------------------------------------
+    def get_settings(self) -> dict:
+        """Return the wallet server settings."""
+        return self._request("GET", "settings")
 
     def update_settings(self, smash_source: str) -> None:
-        """Updates wallet server settings. Currently, the only setting is SMASH server URL"""
-        url = f"{self.wallet_url}v2/settings"
-        headers = {"Content-type": "application/json"}
-        payload = {"settings": {"pool_metadata_source": "direct"}}
-        r = requests.put(url, headers=headers, json=payload)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-        return
+        """Set the pool metadata source: ``"none"``, ``"direct"`` or a SMASH server URL."""
+        self._request("PUT", "settings", body={"settings": {"pool_metadata_source": smash_source}})
 
     def get_smash_health(self) -> dict:
-        """Get health status of currently active SMASH server"""
-        url = f"{self.wallet_url}v2/smash/health"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Get the health status of the active SMASH server."""
+        return self._request("GET", "smash/health")
 
     def get_network_info(self) -> dict:
-        """Returns network information"""
-        url = f"{self.wallet_url}v2/network/information"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Return network information."""
+        return self._request("GET", "network/information")
 
     def get_network_clock(self, force_ntp_check: bool = False) -> dict:
-        """Returns network clock status"""
-        url = f"{self.wallet_url}v2/network/clock?forceNtpCheck={force_ntp_check}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Return the network clock status."""
+        return self._request(
+            "GET", "network/clock", params={"forceNtpCheck": _bool(force_ntp_check)}
+        )
 
     def get_network_params(self) -> dict:
-        """Returns the set of network parameters for the current epoch."""
-        url = f"{self.wallet_url}v2/network/parameters"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Return the network parameters for the current epoch."""
+        return self._request("GET", "network/parameters")
 
     def get_latest_block_header(self) -> dict:
-        """Returns the latest block header available at the chain source"""
-        url = f"{self.wallet_url}v2/blocks/latest/header"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Return the latest block header available at the chain source."""
+        return self._request("GET", "blocks/latest/header")
 
+    # ---- wallets ----------------------------------------------------------------
     def create_wallet(
         self,
         name: str,
         recovery_phrase: list[str],
         passphrase: str,
-        secondary_phrase: list[str] = None,
+        secondary_phrase: list[str] | None = None,
         address_pool_gap: int = 20,
-    ):
-        url = f"{self.wallet_url}v2/wallets"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        tx_body = {
+    ) -> dict:
+        """Create or restore a wallet from a recovery phrase."""
+        body: dict[str, Any] = {
             "name": name,
             "mnemonic_sentence": recovery_phrase,
-            "mnemonic_second_factor": secondary_phrase,
             "passphrase": passphrase,
             "address_pool_gap": address_pool_gap,
         }
-        r = requests.post(url, json=tx_body, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        if secondary_phrase:
+            body["mnemonic_second_factor"] = secondary_phrase
+        return self._request("POST", "wallets", body=body)
 
-    def create_wallet_from_key(
-        self,
-        name: str,
-        xpub_key: list[str],
-        address_pool_gap: int = 20,
-    ):
-        """Creates/restores wallet from an extended public key (account public key + chain code)"""
-        url = f"{self.wallet_url}v2/wallets"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        tx_body = {
-            "name": name,
-            "account_public_key": xpub_key,
-            "address_pool_gap": address_pool_gap,
-        }
-        r = requests.post(url, json=tx_body, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    def create_wallet_from_key(self, name: str, xpub_key: str, address_pool_gap: int = 20) -> dict:
+        """Create or restore a wallet from an account public key (public key + chain code)."""
+        body = {"name": name, "account_public_key": xpub_key, "address_pool_gap": address_pool_gap}
+        return self._request("POST", "wallets", body=body)
 
     def rename_wallet(self, wallet_id: str, name: str) -> dict:
-        """Changes the name of the specified wallet"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}"
-        self.logger.debug(f"URL: {url}")
-        headers = {"Content-type": "application/json"}
-        payload = {"name": name}
-        r = requests.put(url, headers=headers, json=payload)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Change the name of a wallet."""
+        return self._request("PUT", f"wallets/{wallet_id}", body={"name": name})
 
     def update_passphrase(self, wallet_id: str, old_passphrase: str, new_passphrase: str) -> bool:
-        """Changes the name of the specified wallet"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/passphrase"
-        self.logger.debug(f"URL: {url}")
-        headers = {"Content-type": "application/json"}
-        payload = {"old_passphrase": old_passphrase, "new_passphrase": new_passphrase}
-        r = requests.put(url, headers=headers, json=payload)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return False
+        """Change a wallet's passphrase. Returns True (raises on failure)."""
+        self._request(
+            "PUT",
+            f"wallets/{wallet_id}/passphrase",
+            body={"old_passphrase": old_passphrase, "new_passphrase": new_passphrase},
+        )
         return True
 
     def delete_wallet(self, wallet_id: str) -> None:
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.delete(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
+        """Delete a wallet."""
+        self._request("DELETE", f"wallets/{wallet_id}")
 
-    def get_all_wallets(self) -> dict:
-        """Get a list of all created wallets known to the wallet service.
-
-        Returns
-        ----------
-        list
-            List of dicts each representing the wallet info.
-        """
-        url = f"{self.wallet_url}v2/wallets"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    def get_all_wallets(self) -> list[dict]:
+        """Return all wallets known to the wallet server."""
+        return self._request("GET", "wallets")
 
     def get_wallet(self, wallet_id: str) -> dict:
-        """Find the wallet specified by the ID.
-
-        Parameters
-        ----------
-        wallet_id : str
-            The wallet ID.
-        """
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Return the wallet with the given ID."""
+        return self._request("GET", f"wallets/{wallet_id}")
 
     def get_wallet_by_name(self, name: str) -> dict:
-        """Find the wallet from the supplied name (case insensitive).
-
-        Parameters
-        ----------
-        name : str
-            The arbitrary name of the wallet supplied during creation.
-        """
-
-        # First get a list of all wallets known to the local install.
-        all_wallets = self.get_all_wallets()
-        for wallet in all_wallets:
-            if wallet.get("name").lower() == name.lower():
+        """Return the wallet with the given name (case insensitive), or ``{}`` if none."""
+        for wallet in self.get_all_wallets():
+            if wallet.get("name", "").lower() == name.lower():
                 return wallet
         return {}
 
-    def get_balance(self, wallet_id: str) -> tuple:
-        """Get balances of wallet"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return ()
-        payload = json.loads(r.text)
-        lovelace_balance = payload.get("balance").get("total")
-        asset_balances = payload.get("assets").get("total")
-        return lovelace_balance, asset_balances
+    def get_balance(self, wallet_id: str) -> tuple[dict, list]:
+        """Return (lovelace balance, asset balances) of a wallet."""
+        payload = self.get_wallet(wallet_id)
+        return payload["balance"]["total"], payload["assets"]["total"]
 
-    def get_utxo_stats(self, wallet_id: str) -> tuple:
-        """Get wallet's UTxO distribution statistics"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/statistics/utxos"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return ()
-        stats = json.loads(r.text)
-        return stats
+    def get_utxo_stats(self, wallet_id: str) -> dict:
+        """Return the wallet's UTxO distribution statistics."""
+        return self._request("GET", f"wallets/{wallet_id}/statistics/utxos")
 
-    def get_utxo_snapshot(self, wallet_id: str) -> tuple:
-        """Get wallet's UTxO snapshot"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/utxo"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return ()
-        stats = json.loads(r.text)
-        return stats
+    def get_utxo_snapshot(self, wallet_id: str) -> dict:
+        """Return a snapshot of the wallet's UTxO set."""
+        return self._request("GET", f"wallets/{wallet_id}/utxo")
 
-    def get_addresses(self, wallet_id: str) -> list:
-        """Returns a list of addresses tracked by the provided wallet"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/addresses"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return []
-        payload = json.loads(r.text)
-        addresses = [elem.get("id") for elem in payload]
-        return addresses
+    def get_addresses(self, wallet_id: str) -> list[str]:
+        """Return the addresses tracked by the wallet."""
+        return [a["id"] for a in self._request("GET", f"wallets/{wallet_id}/addresses")]
 
     def inspect_address(self, address: str) -> dict:
-        """Get useful information about the structure of an address"""
-        url = f"{self.wallet_url}v2/addresses/{address}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return []
-        payload = json.loads(r.text)
-        return payload
+        """Return information about the structure of an address."""
+        return self._request("GET", f"addresses/{address}")
 
+    # ---- transactions -------------------------------------------------------------
     def get_transaction(self, wallet_id: str, tx_id: str) -> dict:
-        """Pull information about the specified transaction."""
-        self.logger.info(f"Querying information for transaction {tx_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions/{tx_id}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Return information about a transaction."""
+        return self._request("GET", f"wallets/{wallet_id}/transactions/{tx_id}")
 
-    def get_transactions(self, wallet_id: str) -> dict:
-        """List all transactions for the given wallet"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    def get_transactions(self, wallet_id: str) -> list[dict]:
+        """List all transactions of a wallet."""
+        return self._request("GET", f"wallets/{wallet_id}/transactions")
 
     def forget_transaction(self, wallet_id: str, tx_id: str) -> None:
-        """Attempt to forget a pending transaction."""
-        self.logger.info(f"Forgetting transaction {tx_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions/{tx_id}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-        return
+        """Forget a pending transaction."""
+        self._request("DELETE", f"wallets/{wallet_id}/transactions/{tx_id}")
 
     def confirm_tx(
         self, wallet_id: str, tx_id: str, timeout: float = 600, pause: float = 5
     ) -> bool:
-        """Checks the given transaction and waits until it's submitted."""
-        start_time = time.time()
+        """Wait until a transaction is in the ledger (True) or expired (False).
+
+        Raises WalletError on timeout.
+        """
+        start_time = time.monotonic()
         while True:
-            tx_data = self.get_transaction(wallet_id, tx_id)
-            self.logger.info(f"TX status: {tx_data.get('status')}")
-            if tx_data.get("status") == "in_ledger":
+            status = self.get_transaction(wallet_id, tx_id).get("status")
+            self.logger.info("TX %s status: %s", tx_id, status)
+            if status == "in_ledger":
                 return True
-            if tx_data.get("status") == "expired":
+            if status == "expired":
                 return False
-            if time.time() - start_time > timeout:
-                raise WalletError("Timeout waiting for transaction confirmation.")
-            self.logger.info("Transaction not yet confirmed, pausing before next check...")
+            if time.monotonic() - start_time > timeout:
+                raise WalletError(f"Timeout waiting for transaction {tx_id} confirmation.")
             time.sleep(pause)
 
-    def get_assets(self, wallet_id: str) -> dict:
-        """List all assets associated with the wallet (i.e. assets that have ever been spendable by the wallet)"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/assets"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    def get_assets(self, wallet_id: str) -> list[dict]:
+        """List all assets that have ever been spendable by the wallet."""
+        return self._request("GET", f"wallets/{wallet_id}/assets")
 
-    def get_asset(self, wallet_id: str, policy_id: str, asset_name: str = None) -> dict:
-        """Fetch a single asset associated with the wallet (i.e. must have at one point been spendable by the wallet)"""
+    def get_asset(self, wallet_id: str, policy_id: str, asset_name: str | None = None) -> dict:
+        """Return one asset associated with the wallet."""
+        path = f"wallets/{wallet_id}/assets/{policy_id}"
         if asset_name:
-            url = f"{self.wallet_url}v2/wallets/{wallet_id}/assets/{policy_id}/{asset_name}"
-        else:
-            url = f"{self.wallet_url}v2/wallets/{wallet_id}/assets/{policy_id}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+            path += f"/{asset_name}"
+        return self._request("GET", path)
 
-    def estimate_tx_fee(
-        self,
-        wallet_id: str,
-        rx_address: str,
-        quantity: int,
-    ) -> dict:
-        """Estimate the fee for a transaction"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/payment-fees"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        tx_body = {
+    def estimate_tx_fee(self, wallet_id: str, rx_address: str, quantity: int) -> dict:
+        """Estimate the fee for sending ``quantity`` lovelace to ``rx_address``."""
+        body = {
             "payments": [
-                {
-                    "address": rx_address,
-                    "amount": {"quantity": quantity, "unit": "lovelace"},
-                }
+                {"address": rx_address, "amount": {"quantity": int(quantity), "unit": "lovelace"}}
             ],
             "withdrawal": "self",
         }
-        self.logger.debug(
-            f"Estimate fees for sending {quantity:,} lovelace ({quantity / 1e6} ADA) to address {rx_address}..."
-        )
-        r = requests.post(url, json=tx_body, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
+        return self._request("POST", f"wallets/{wallet_id}/payment-fees", body=body)
+
+    def _post_payment(self, wallet_id: str, body: dict, wait: bool) -> dict:
+        payload = self._request("POST", f"wallets/{wallet_id}/transactions", body=body)
+        if wait:
+            tx_id = payload["id"]
+            self.confirm_tx(wallet_id, tx_id)
+            return self.get_transaction(wallet_id, tx_id)
         return payload
 
     def send_lovelace(
@@ -425,88 +279,59 @@ class WalletHTTP:
         passphrase: str,
         wait: bool = False,
     ) -> dict:
-        """Sends the specified amount of lovelace to the provided address"""
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        tx_body = {
+        """Send ``quantity`` lovelace to ``rx_address``."""
+        self.logger.info("Sending %s lovelace to %s", f"{int(quantity):,}", rx_address)
+        body = {
             "passphrase": passphrase,
             "payments": [
-                {
-                    "address": rx_address,
-                    "amount": {"quantity": quantity, "unit": "lovelace"},
-                }
+                {"address": rx_address, "amount": {"quantity": int(quantity), "unit": "lovelace"}}
             ],
             "withdrawal": "self",
         }
-        self.logger.debug(
-            f"Sending {quantity:,} lovelace ({quantity / 1e6} ADA) to address {rx_address}..."
-        )
-        r = requests.post(url, json=tx_body, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        if wait:
-            tx_id = payload.get("id")
-            self.confirm_tx(wallet_id, tx_id)
-            return self.get_transaction(wallet_id, tx_id)
-        return payload
+        return self._post_payment(wallet_id, body, wait)
 
     def send_ada(
         self,
         wallet_id: str,
         rx_address: str,
-        quantity_ada: int,
+        quantity_ada: float,
         passphrase: str,
         wait: bool = False,
     ) -> dict:
-        """Sends the specified amount of ADA to the provided address"""
-        return self.send_lovelace(wallet_id, rx_address, quantity_ada * 1_000_000, passphrase, wait)
+        """Send ``quantity_ada`` ADA to ``rx_address``."""
+        lovelace = round(quantity_ada * 1_000_000)
+        return self.send_lovelace(wallet_id, rx_address, lovelace, passphrase, wait)
+
+    @staticmethod
+    def _min_lovelace(assets: Sequence[dict]) -> int:
+        return minimum_utxo(
+            {"utxoCostPerWord": _UTXO_COST_PER_WORD},
+            [f"{a.get('policy_id')}.{a.get('asset_name')}" for a in assets],
+        )
 
     def send_tokens(
         self,
         wallet_id: str,
         rx_address: str,
-        assets: list,
+        assets: list[dict],
         passphrase: str,
         lovelace_amount: int = 0,
         wait: bool = False,
     ) -> dict:
-        """Sends the specified amount of tokens to the provided address
+        """Send native tokens to ``rx_address``.
 
-        assets is a list of dicts comprised of the following:
-          {
-              "policy_id": str, # unique mint value
-              "asset_name": str, # token_id
-              "quantity": int # 1
-          }
-
-        Note: There is a minimum amount of lovelace that must be included with
-              token transactions. If the specified amount is less than this
-              minimum value, it will be automatically calculated.
+        ``assets`` is a list of ``{"policy_id": str, "asset_name": str (hex),
+        "quantity": int}``. ``lovelace_amount`` is raised to an estimated
+        minimum if it is lower.
         """
-
-        # Make sure we send at least the minimum lovelace amount
-        min_lovelace = minimum_utxo(
-            {
-                "utxoCostPerWord": 34482,  # Const. from Alonzo genesis file
-            },
-            [f"{asset.get('policy_id')}.{asset.get('asset_name')}" for asset in assets],
+        lovelace_amount = max(int(lovelace_amount), self._min_lovelace(assets))
+        self.logger.info(
+            "Sending %d unique tokens and %s lovelace to %s",
+            len(assets),
+            f"{lovelace_amount:,}",
+            rx_address,
         )
-        if lovelace_amount < min_lovelace:
-            lovelace_amount = min_lovelace
-
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        tx_body = {
+        body = {
             "passphrase": passphrase,
             "payments": [
                 {
@@ -517,364 +342,110 @@ class WalletHTTP:
             ],
             "withdrawal": "self",
         }
-        self.logger.info(
-            f"Sending {len(assets)} unique tokens and {lovelace_amount:,} lovelace ({lovelace_amount / 1e6} ADA) to address {rx_address}..."
-        )
-        r = requests.post(url, json=tx_body, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-
-        payload = json.loads(r.text)
-        self.logger.debug(f"Tokens sent! Payload {payload}")
-        if wait:
-            tx_id = payload.get("id")
-            self.confirm_tx(wallet_id, tx_id)
-            return self.get_transaction(wallet_id, tx_id)
-        return payload
+        return self._post_payment(wallet_id, body, wait)
 
     def send_batch_tx(
         self,
         wallet_id: str,
-        payments: list,
+        payments: list[dict],
         passphrase: str,
         wait: bool = False,
     ) -> dict:
-        """Sends a batch of transactions. Takes in a list of payments dicts of the following format:
-        [
-            {
-                "address": "addr...",
-                "amount": {
-                    "quantity": <int>,
-                    "unit": "lovelace"
-                },
-                "assets": [
-                    {
-                        "policy_id": <hex string>,
-                        "asset_name": <str>, # ASCII-formatted hex string
-                        "quantity": <int>
-                    }
-                ]
-            }
-        ]
+        """Send several payments in one transaction.
+
+        Each payment is ``{"address": str, "amount": {"quantity": int, "unit":
+        "lovelace"}, "assets": [...]}`` (``assets`` optional). Amounts below an
+        estimated minimum are raised; the caller's list is not modified.
         """
+        prepared = []
         for payment in payments:
-            # Make sure we send at least the minimum lovelace amount
-            assets = payment.get("assets") if "assets" in payment.keys() else []
-            lovelace_amount = payment.get("amount").get("quantity")
-            min_lovelace = minimum_utxo(
-                {
-                    "utxoCostPerWord": 34482,  # Const. from Alonzo genesis file
-                },
-                [f"{asset.get('policy_id')}.{asset.get('asset_name')}" for asset in assets],
-            )
-            if lovelace_amount < min_lovelace:
-                payment["amount"]["quantity"] = min_lovelace
-
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        tx_body = {
-            "passphrase": passphrase,
-            "payments": payments,
-            "withdrawal": "self",
-        }
-        self.logger.debug(f"Sending batch of {len(payments)} payments...")
-        r = requests.post(url, json=tx_body, headers=headers)
-        if not r.ok:
-            self.logger.error(f"ERROR: Bad status code received: {r.status_code}, {r.text}")
-            return {}
-
-        payload = json.loads(r.text)
-        self.logger.debug(f"Tokens sent! Payload {payload}")
-        if wait:
-            tx_id = payload.get("id")
-            self.confirm_tx(wallet_id, tx_id)
-            return self.get_transaction(wallet_id, tx_id)
-        return payload
+            payment = json.loads(json.dumps(payment))  # deep copy
+            minimum = self._min_lovelace(payment.get("assets", []))
+            if payment["amount"]["quantity"] < minimum:
+                payment["amount"]["quantity"] = minimum
+            prepared.append(payment)
+        self.logger.info("Sending batch of %d payments", len(prepared))
+        body = {"passphrase": passphrase, "payments": prepared, "withdrawal": "self"}
+        return self._post_payment(wallet_id, body, wait)
 
     def construct_transaction(self, wallet_id: str, payload: dict) -> dict:
-        """Create a transaction to be signed from the wallet.
-        For simple transactions, you can use the send_ada or send_lovelace functions.
-        This function provides the ability to send batch transactions of ADA and tokens,
-        as well as minting/burning tokens, and stake delegation. See cardano-wallet API for
-        more information.
+        """Construct an unsigned transaction (payments, metadata, minting, delegation, ...).
 
-        Expects a payload dict of the following format:
-
-        {
-          "payments": [
-            {
-              "address": "addr1sjck9mdmfyhzvjhydcjllgj9vjvl522w0573ncustrrr2rg7h9azg4cyqd36yyd48t5ut72hgld0fg2xfvz82xgwh7wal6g2xt8n996s3xvu5g",
-              "amount": {
-                "quantity": 42000000,
-                "unit": "lovelace"
-              },
-              "assets": [
-                {
-                  "policy_id": "65ab82542b0ca20391caaf66a4d4d7897d281f9c136cd3513136945b",
-                  "asset_name": "",
-                  "quantity": 0
-                }
-              ]
-            }
-          ],
-          "withdrawal": "self",
-          "metadata": {
-            "0": {
-              "string": "cardano"
-            },
-              "int": 14
-            "1": {
-              "bytes": "2512a00e9653fe49a44a5886202e24d77eeb998f"
-            }
-          },
-          "mint_burn": [
-            {
-              "policy_script_template": "string",
-              "asset_name": "",
-              "operation": {
-                "mint": {
-                  "receiving_address": "addr1sjck9mdmfyhzvjhydcjllgj9vjvl522w0573ncustrrr2rg7h9azg4cyqd36yyd48t5ut72hgld0fg2xfvz82xgwh7wal6g2xt8n996s3xvu5g",
-                  "quantity": 0
-                }
-              }
-            }
-          ],
-          "delegations": [
-            {
-              "join": {
-                "pool": "pool1wqaz0q0zhtxlgn0ewssevn2mrtm30fgh2g7hr7z9rj5856457mm",
-                "stake_key_index": "1852H"
-              }
-            }
-          ],
-          "validity_interval": {
-            "invalid_before": {
-              "quantity": 10,
-              "unit": "second"
-            },
-            "invalid_hereafter": {
-              "quantity": 10,
-              "unit": "second"
-            }
-          },
-          "encoding": "base16"
-        }
+        See ``POST /wallets/{walletId}/transactions-construct`` in the
+        cardano-wallet API documentation for the payload format.
         """
-        self.logger.info(f"Constructing new transaction for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions-construct"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        self.logger.debug(f"Constructing transaction with the following payload: {payload}")
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        return self._request("POST", f"wallets/{wallet_id}/transactions-construct", body=payload)
 
     def sign_transaction(self, wallet_id: str, passphrase: str, tx: str) -> dict:
-        """Sign a serialized transaction (i.e. output of construct_transaction).
-        Returns the signed transaction."""
-        self.logger.info(f"Signing serialized transaction for wallet ID {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions-sign"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"passphrase": passphrase, "transaction": tx}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Sign a serialized transaction (e.g. the output of construct_transaction)."""
+        return self._request(
+            "POST",
+            f"wallets/{wallet_id}/transactions-sign",
+            body={"passphrase": passphrase, "transaction": tx},
+        )
 
     def decode_transaction(self, wallet_id: str, tx: str) -> dict:
-        """Decode a serialized transaction (e.g. output of construct_transaction)."""
-        self.logger.info(f"Decoding serialized transaction for wallet ID {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions-decode"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"transaction": tx}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Decode a serialized transaction."""
+        return self._request(
+            "POST", f"wallets/{wallet_id}/transactions-decode", body={"transaction": tx}
+        )
 
     def submit_transaction(self, wallet_id: str, tx: str) -> dict:
-        """Submit a signed, serialized transaction (e.g. output of sign_transaction)."""
-        self.logger.info(f"Submitting transaction for wallet ID {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/transactions-submit"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"transaction": tx}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
-
-    def create_migration_plan(self, wallet_id: str, dest_addresses: list) -> dict:
-        """Creates a plan for migrating the full UTxO balance from the specified wallet to another wallet."""
-        self.logger.info(f"Creating migration plan for wallet ID {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/migrations/plan"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"addresses": dest_addresses}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
-
-    def migrate_wallet(self, wallet_id: str, passphrase: str, dest_addresses: list) -> dict:
-        """Migrates the full UTxO balance from the specified wallet to another wallet."""
-        self.logger.info(f"Migrating wallet ID {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/migrations"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"passphrase": passphrase, "addresses": dest_addresses}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
-
-    def list_stake_keys(self, wallet_id: str) -> dict:
-        """List stake keys relevant to the wallet, and how much ada is associated with each."""
-        self.logger.debug(f"Listing stake keys for wallet ID {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/stake-keys"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
-
-    def list_stake_pools(self, lovelace_to_stake: int) -> dict:
-        """List all known stake pools, ordered by descending non_myopic_member_rewards"""
-        self.logger.debug(
-            f"Listing stake pools, ordered for stake amount of {lovelace_to_stake} lovelace"
+        """Submit a signed, serialized transaction."""
+        return self._request(
+            "POST", f"wallets/{wallet_id}/transactions-submit", body={"transaction": tx}
         )
-        url = f"{self.wallet_url}v2/stake-pools?stake={lovelace_to_stake}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+
+    def create_migration_plan(self, wallet_id: str, dest_addresses: list[str]) -> dict:
+        """Plan migrating the wallet's whole UTxO balance to ``dest_addresses``."""
+        return self._request(
+            "POST", f"wallets/{wallet_id}/migrations/plan", body={"addresses": dest_addresses}
+        )
+
+    def migrate_wallet(self, wallet_id: str, passphrase: str, dest_addresses: list[str]) -> dict:
+        """Migrate the wallet's whole UTxO balance to ``dest_addresses``."""
+        return self._request(
+            "POST",
+            f"wallets/{wallet_id}/migrations",
+            body={"passphrase": passphrase, "addresses": dest_addresses},
+        )
+
+    # ---- staking ---------------------------------------------------------------------
+    def list_stake_keys(self, wallet_id: str) -> dict:
+        """List the wallet's stake keys and the ADA associated with each."""
+        return self._request("GET", f"wallets/{wallet_id}/stake-keys")
+
+    def list_stake_pools(self, lovelace_to_stake: int) -> list[dict]:
+        """List known stake pools, ordered by non-myopic member rewards for this stake."""
+        return self._request("GET", "stake-pools", params={"stake": int(lovelace_to_stake)})
 
     def pool_maintenance_actions(self) -> dict:
-        """View the status of stake pool maintenance actions for the local node"""
-        self.logger.debug("Viewing stake pool maintenance actions.")
-        url = f"{self.wallet_url}v2/stake-pools/maintenance-actions"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Return the status of stake pool maintenance actions."""
+        return self._request("GET", "stake-pools/maintenance-actions")
 
     def trigger_pool_maintenance(self, action: str) -> None:
-        """Performs maintenance actions on stake pools for the local node
-        (e.g. based on the output of pool_maintenance_actions)"""
-        self.logger.info(f"Performing stake pool maintenance action: {action}")
-        url = f"{self.wallet_url}v2/stake-pools/maintenance-actions"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"maintenance_action": action}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-        return
+        """Trigger a stake pool maintenance action (e.g. ``"gc_stake_pools"``)."""
+        self._request(
+            "POST", "stake-pools/maintenance-actions", body={"maintenance_action": action}
+        )
 
     def estimate_delegation_fee(self, wallet_id: str) -> dict:
-        """Estimate fee for joining or leaving a stake pool."""
-        self.logger.debug(f"Estimating delegation fee for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/delegation-fees"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Estimate the fee for joining or leaving a stake pool."""
+        return self._request("GET", f"wallets/{wallet_id}/delegation-fees")
 
-    def join_stake_pool(self, wallet_id: str, passphrase: str, pool_id: str) -> None:
-        """Delegate all addresses from the given wallet to the given stake pool"""
-        self.logger.debug(f"Delegating wallet {wallet_id} to stake pool {pool_id}")
-        url = f"{self.wallet_url}v2/stake-pools/{pool_id}/wallets/{wallet_id}"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"passphrase": passphrase}
-        r = requests.put(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-        return
+    def join_stake_pool(self, wallet_id: str, passphrase: str, pool_id: str) -> dict:
+        """Delegate the wallet to a stake pool; return the transaction."""
+        return self._request(
+            "PUT", f"stake-pools/{pool_id}/wallets/{wallet_id}", body={"passphrase": passphrase}
+        )
 
     def quit_staking(self, wallet_id: str, passphrase: str) -> dict:
-        """Stop delegating completely. The wallet's stake will become inactive and
-        rewards will be withdrawn automatically"""
-        self.logger.debug(f"Stopping delegation for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/stake-pools/*/wallets/{wallet_id}"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"passphrase": passphrase}
-        r = requests.delete(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+        """Stop delegating; rewards are withdrawn automatically. Returns the transaction."""
+        return self._request(
+            "DELETE", f"stake-pools/*/wallets/{wallet_id}", body={"passphrase": passphrase}
+        )
 
+    # ---- keys and policies -----------------------------------------------------------
     def create_account_public_key(
         self,
         wallet_id: str,
@@ -882,141 +453,88 @@ class WalletHTTP:
         passphrase: str,
         format: str = "non_extended",
         purpose: str = "1852H",
-    ) -> dict:
-        """Derive an account public key for any account index. For this key
-        derivation to be possible, the wallet must have been created from mnemonic."""
-        self.logger.info(f"Deriving account public key for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/keys/{index}"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"passphrase": passphrase, "format": format, "purpose": purpose}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    ) -> str:
+        """Derive an account public key (wallet must be created from a mnemonic)."""
+        return self._request(
+            "POST",
+            f"wallets/{wallet_id}/keys/{index}",
+            body={"passphrase": passphrase, "format": format, "purpose": purpose},
+        )
 
-    def get_account_public_key(self, wallet_id: str) -> dict:
-        """Retrieve the account public key of this wallet"""
-        self.logger.debug(f"Retrieving account public key for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/keys"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    def get_account_public_key(self, wallet_id: str) -> str:
+        """Return the wallet's account public key."""
+        return self._request("GET", f"wallets/{wallet_id}/keys")
 
-    def get_public_key(self, wallet_id: str, role: str, index: str) -> dict:
-        """Retrieve the public key for the given role and derivation index of this wallet.
-        Options for role are: utxo_external, utxo_internal, or mutable_account."""
-        self.logger.debug(f"Retrieving public key for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/keys/{role}/{index}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    def get_public_key(self, wallet_id: str, role: str, index: str) -> str:
+        """Return the public key for a role (utxo_external, utxo_internal,
+        mutable_account) and derivation index."""
+        return self._request("GET", f"wallets/{wallet_id}/keys/{role}/{index}")
 
-    def create_policy_id(self, wallet_id: str, policy_script_template: dict) -> dict:
-        """Create a new policy ID for the wallet. See cardano-wallet documentation for specifics about the policy_script_template format.
-        To create a policy signed by only this wallet, you can simply provide the string 'cosigner#0'.
+    def create_policy_id(self, wallet_id: str, policy_script_template: Any) -> dict:
+        """Create a policy ID. Use ``"cosigner#0"`` for a policy signed by this wallet only."""
+        return self._request(
+            "POST",
+            f"wallets/{wallet_id}/policy-id",
+            body={"policy_script_template": policy_script_template},
+        )
 
-        Note: 'cosigner#0' stands for our wallet’s policy key. In case of Shelley wallet we have only one. In the future, in the Shared
-        wallets, we’ll be able to construct a minting/burning script with many policy keys shared between different users and they will
-        be identified as 'cosigner#1', 'cosigner#2', etc"""
-        self.logger.debug(f"Creating policy ID for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/policy-id"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"policy_script_template": policy_script_template}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    def create_policy_key(self, wallet_id: str, passphrase: str, hash_format: bool = False) -> str:
+        """Create the wallet's policy key (``hash_format=True`` returns its hash)."""
+        return self._request(
+            "POST",
+            f"wallets/{wallet_id}/policy-key",
+            params={"hash": _bool(hash_format)},
+            body={"passphrase": passphrase},
+        )
 
-    def create_policy_key(
-        self,
-        wallet_id: str,
-        passphrase: str,
-        hash_format: bool = False,
-    ) -> dict:
-        """Create policy key for the wallet. hash_format = True returns a hash of the key instead."""
-        self.logger.info(f"Creating policy key for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/policy-key?hash={hash_format}"
-        self.logger.debug(f"URL: {url}")
-        headers = {
-            "Content-type": "application/json",
-            "Accept": "application/json",
-        }
-        payload = {"passphrase": passphrase}
-        r = requests.post(url, json=payload, headers=headers)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
-
-    def get_policy_key(self, wallet_id: str, hash_format: bool = False) -> dict:
-        """Get policy key for derivation index 0. hash_format = True returns a hash of the
-        key instead."""
-        self.logger.debug(f"Retrieving policy key for wallet {wallet_id}")
-        url = f"{self.wallet_url}v2/wallets/{wallet_id}/policy-key?hash={hash_format}"
-        self.logger.debug(f"URL: {url}")
-        r = requests.get(url)
-        if not r.ok:
-            self.logger.error(f"Bad status code received: {r.status_code}, {r.text}")
-            return {}
-        payload = json.loads(r.text)
-        self.logger.debug(r.text)
-        return payload
+    def get_policy_key(self, wallet_id: str, hash_format: bool = False) -> str:
+        """Return the policy key for derivation index 0 (or its hash)."""
+        return self._request(
+            "GET", f"wallets/{wallet_id}/policy-key", params={"hash": _bool(hash_format)}
+        )
 
 
 class WalletCLI:
-    """We recommend using the WalletHTTP class over this CLI class"""
+    """Client for the ``cardano-wallet`` command line. Prefer :class:`WalletHTTP`.
+
+    Commands run as argument lists (no shell). Every failure raises WalletError.
+    """
 
     def __init__(
         self,
-        path_to_cli,
-        port=8090,
-        network="--mainnet",
-    ):
-        self.cli = path_to_cli
-        self.network = network
-        self.port = port
+        path_to_cli: PathLike,
+        port: int = 8090,
+        network: str = "--mainnet",
+        timeout: float = 60.0,
+    ) -> None:
+        self.cli = str(path_to_cli)
+        self.network = network  # kept for compatibility; wallet commands talk to the server
+        self.port = int(port)
+        self.timeout = timeout
         self.logger = logging.getLogger(__name__)
 
-    def run_cli(self, cmd) -> tuple:
-        # Execute the commands locally
-        # For network instances use the HTTP class.
-        cmd = f"{self.cli} {cmd}"
-        result = subprocess.run(shlex.split(cmd), capture_output=True)
-        stdout = result.stdout.decode().strip()
-        stderr = result.stderr.decode().strip()
-        self.logger.debug(f'CMD: "{cmd}"')
-        self.logger.debug(f'stdout: "{stdout}"')
-        self.logger.debug(f'stderr: "{stderr}"')
-        ResultType = namedtuple("Result", "stdout, stderr")
-        return ResultType(stdout, stderr)
+    def _run(self, args: Sequence[str]) -> str:
+        argv = [self.cli, *args]
+        self.logger.debug("CMD: %s", argv)
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise WalletError(f"cardano-wallet failed to run: {exc}") from exc
+        if proc.returncode != 0:
+            first = next((ln for ln in proc.stderr.splitlines() if ln.strip()), "")
+            raise WalletError(f"cardano-wallet exited with code {proc.returncode}: {first}")
+        return proc.stdout.strip()
+
+    def _run_json(self, args: Sequence[str]) -> Any:
+        out = self._run(args)
+        try:
+            return json.loads(out)
+        except json.JSONDecodeError as exc:
+            raise WalletError(f"Unparseable cardano-wallet output: {out[:200]}") from exc
 
     def recovery_phrase_generate(self, size: int = 24) -> str:
-        """Generate a recovery or seed phrase (mnemonic)."""
-        result = self.run_cli(f"recovery-phrase generate --size={size}")
-        return result.stdout
+        """Generate a recovery (seed) phrase."""
+        return self._run(["recovery-phrase", "generate", f"--size={int(size)}"])
 
     def create_wallet(
         self,
@@ -1026,139 +544,72 @@ class WalletCLI:
         secondary_phrase: str = " ",
         address_pool_gap: int = 20,
     ) -> None:
-        """Creates a new wallet with the provided recovery phrase and optional secondary phrase"""
-        self.logger.debug("Running create wallet command...")
-        child = pexpect.spawn(
-            f"{self.cli} wallet create from-recovery-phrase {name} --port {self.port} --address-pool-gap {address_pool_gap}",
-            timeout=2,
-        )
-        try:
-            child.expect("Please enter the .* recovery phrase:")
-            child.sendline(recovery_phrase)
-            child.expect("Please enter a .* second factor:")
-            child.sendline(secondary_phrase)
-            child.expect("Please enter a passphrase:")
-            child.sendline(passphrase)
-            child.expect("Enter the passphrase a second time:")
-            child.sendline(passphrase)
-            child.expect("Ok.")
-            self.logger.debug(f"Create wallet result: {child.after}")
-        except:
-            self.logger.error(f"Error creating wallet: {child}")
+        """Create a wallet from a recovery phrase (answers the CLI's interactive prompts).
 
-    def create_wallet_from_key(
-        self,
-        name: str,
-        xpub_key: str,
-        address_pool_gap: int = 20,
-    ) -> dict:
-        """Creates a new wallet with the provided account extended public key (public key + chain code)"""
-        self.logger.debug("Running create wallet command...")
-        res = self.run_cli(
-            f"wallet create from-public-key {name} --address-pool-gap {address_pool_gap} {xpub_key}"
-        )
-        if len(res.stdout) > 0:
-            wallet = json.loads(res.stdout)
-            return wallet
-        else:
-            return {}
-
-    def get_all_wallets(self) -> dict:
-        """Get a list of all created wallets known to the wallet service.
-
-        Returns
-        ----------
-        list
-            List of dicts each representing the wallet info.
+        Raises WalletError if any prompt is not seen. The secrets are typed into
+        the child's terminal only and never logged or included in errors.
         """
-        wallet_list = []
-        res = self.run_cli("wallet list")
-        if len(res.stdout) > 0:
-            wallet_list = json.loads(res.stdout)
-            return wallet_list
-        else:
-            return {}
+        args = [
+            "wallet", "create", "from-recovery-phrase", "--port", str(self.port),
+            "--address-pool-gap", str(int(address_pool_gap)), name,
+        ]  # fmt: skip
+        self.logger.debug("CMD: %s", [self.cli, *args])
+        child = pexpect.spawn(self.cli, args, timeout=10, encoding="utf-8", echo=False)
+        step = "start"
+        try:
+            for label, prompt, answer in (
+                ("recovery phrase", "Please enter the .* recovery phrase:", recovery_phrase),
+                ("second factor", "Please enter a .* second factor:", secondary_phrase),
+                ("passphrase", "Please enter a passphrase:", passphrase),
+                ("passphrase confirmation", "Enter the passphrase a second time:", passphrase),
+            ):
+                step = label
+                child.expect(prompt)
+                child.sendline(answer)
+            step = "confirmation"
+            child.expect("Ok.")
+        except (pexpect.EOF, pexpect.TIMEOUT) as exc:
+            raise WalletError(
+                f"Creating wallet {name!r} failed at the {step} prompt ({type(exc).__name__})."
+            ) from None
+        finally:
+            child.close()
+
+    def create_wallet_from_key(self, name: str, xpub_key: str, address_pool_gap: int = 20) -> dict:
+        """Create a wallet from an account public key (public key + chain code)."""
+        return self._run_json(
+            ["wallet", "create", "from-public-key", "--port", str(self.port),
+             "--address-pool-gap", str(int(address_pool_gap)), name, xpub_key]
+        )  # fmt: skip
+
+    def get_all_wallets(self) -> list[dict]:
+        """Return all wallets known to the wallet server."""
+        return self._run_json(["wallet", "list", "--port", str(self.port)])
 
     def get_wallet(self, wallet_id: str) -> dict:
-        """Find the wallet specified by the ID.
-
-        Parameters
-        ----------
-        wallet_id : str
-            The wallet ID.
-        """
-
-        res = self.run_cli(f"wallet get --port={self.port} {wallet_id}")
-        if "ok" in res.stderr.lower():
-            return json.loads(res.stdout)
-        return {}
+        """Return the wallet with the given ID."""
+        return self._run_json(["wallet", "get", "--port", str(self.port), wallet_id])
 
     def get_wallet_by_name(self, name: str) -> dict:
-        """Find the wallet from the supplied name (case insensitive).
-
-        Parameters
-        ----------
-        name : str
-            The arbitrary name of the wallet supplied during creation.
-        """
-
-        # First get a list of all wallets known to the local install.
-        all_wallets = self.get_all_wallets()
-        for wallet in all_wallets:
-            if wallet.get("name").lower() == name.lower():
+        """Return the wallet with the given name (case insensitive), or ``{}`` if none."""
+        for wallet in self.get_all_wallets():
+            if wallet.get("name", "").lower() == name.lower():
                 return wallet
         return {}
 
     def delete_wallet(self, wallet_id: str) -> None:
-        """Delete a wallet from cardano-wallet data by ID.
-
-        Parameters
-        ----------
-        wallet_id : str
-            The wallet ID.
-
-        Raises
-        ------
-        WalletError
-            If the wallet ID is not found.
-        """
-        res = self.run_cli(f"wallet delete --port {self.port} {wallet_id}")
-        if len(res.stderr) > 3:  # stderr is "Ok." on success
-            raise WalletError(res.stderr)
+        """Delete a wallet (raises WalletError if it does not exist)."""
+        self._run(["wallet", "delete", "--port", str(self.port), wallet_id])
 
     def get_balance(self, wallet_id: str) -> float:
-        """Get the wallet balance in ADA.
-
-        Parameters
-        ----------
-        wallet_id : str
-            The wallet ID.
-
-        Returns
-        ----------
-        float
-            The total wallet balance (including rewards) in ADA.
-        """
-        # TODO: Add asset balance
+        """Return the wallet's total balance (including rewards) in ADA."""
         wallet = self.get_wallet(wallet_id)
-        bal = float(wallet.get("balance").get("total").get("quantity"))
-        return bal / 1_000_000  # Return the value in units of ADA
+        return int(wallet["balance"]["total"]["quantity"]) / 1_000_000
 
     def get_utxo_stats(self, wallet_id: str) -> dict:
-        """Get wallet's UTxO distribution statistics"""
-        wallet = self.get_wallet(wallet_id)
-        res = self.run_cli(f"wallet utxo --port {self.port} {wallet_id}")
-        if res:
-            return json.loads(res.stdout)
+        """Return the wallet's UTxO distribution statistics."""
+        return self._run_json(["wallet", "utxo", "--port", str(self.port), wallet_id])
 
     def get_utxo_snapshot(self, wallet_id: str) -> dict:
-        """Get wallet's UTxO snapshot"""
-        wallet = self.get_wallet(wallet_id)
-        res = self.run_cli(f"wallet utxo-snapshot --port {self.port} {wallet_id}")
-        if res:
-            return json.loads(res.stdout)
-
-
-if __name__ == "__main__":
-    # Not used as a script
-    pass
+        """Return a snapshot of the wallet's UTxO set."""
+        return self._run_json(["wallet", "utxo-snapshot", "--port", str(self.port), wallet_id])
