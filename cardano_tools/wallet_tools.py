@@ -4,7 +4,6 @@ import shlex
 import subprocess
 import time
 from collections import namedtuple
-from pathlib import Path
 
 import pexpect
 import requests
@@ -496,7 +495,7 @@ class WalletHTTP:
             {
                 "utxoCostPerWord": 34482,  # Const. from Alonzo genesis file
             },
-            [f"{asset.get('policy_id')}.{asset.get('asset_name')}" for asset in assets]
+            [f"{asset.get('policy_id')}.{asset.get('asset_name')}" for asset in assets],
         )
         if lovelace_amount < min_lovelace:
             lovelace_amount = min_lovelace
@@ -803,7 +802,7 @@ class WalletHTTP:
 
     def pool_maintenance_actions(self) -> dict:
         """View the status of stake pool maintenance actions for the local node"""
-        self.logger.debug(f"Viewing stake pool maintenance actions.")
+        self.logger.debug("Viewing stake pool maintenance actions.")
         url = f"{self.wallet_url}v2/stake-pools/maintenance-actions"
         self.logger.debug(f"URL: {url}")
         r = requests.get(url)
@@ -1028,7 +1027,7 @@ class WalletCLI:
         address_pool_gap: int = 20,
     ) -> None:
         """Creates a new wallet with the provided recovery phrase and optional secondary phrase"""
-        self.logger.debug(f"Running create wallet command...")
+        self.logger.debug("Running create wallet command...")
         child = pexpect.spawn(
             f"{self.cli} wallet create from-recovery-phrase {name} --port {self.port} --address-pool-gap {address_pool_gap}",
             timeout=2,
@@ -1054,7 +1053,7 @@ class WalletCLI:
         address_pool_gap: int = 20,
     ) -> dict:
         """Creates a new wallet with the provided account extended public key (public key + chain code)"""
-        self.logger.debug(f"Running create wallet command...")
+        self.logger.debug("Running create wallet command...")
         res = self.run_cli(
             f"wallet create from-public-key {name} --address-pool-gap {address_pool_gap} {xpub_key}"
         )

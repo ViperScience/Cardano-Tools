@@ -5,10 +5,8 @@ import shlex
 import subprocess
 import sys
 from collections import namedtuple
-from ctypes import Union
 from datetime import datetime
 from pathlib import Path
-from typing import Tuple
 
 import requests
 
@@ -60,7 +58,7 @@ class NodeCLI:
     def check_node_version(self):
         res = self.run_cli(f"{self.cli} --version")
         if res.stdout.split(" ")[1] != LATEST_SUPPORTED_CLI_VERSION:
-            self.logger.warning(f"Unsupported cardano-node version.")
+            self.logger.warning("Unsupported cardano-node version.")
 
     def run_cli(self, cmd):
         os.environ["CARDANO_NODE_SOCKET_PATH"] = self.socket
@@ -74,7 +72,7 @@ class NodeCLI:
         return ResultType(stdout, stderr)
 
     def _load_text_file(self, fpath):
-        text = open(fpath, "r").read()
+        text = open(fpath).read()
         return text
 
     def _dump_text_file(self, fpath, datastr):
@@ -230,7 +228,7 @@ class NodeCLI:
             The key hash.
         """
         result = self.run_cli(
-            f"{self.cli} address key-hash " f"--payment-verification-key-file {vkey_path}"
+            f"{self.cli} address key-hash --payment-verification-key-file {vkey_path}"
         )
         return result.stdout
 
@@ -254,7 +252,9 @@ class NodeCLI:
 
         # Query the UTXOs for the given address (this will not get everything
         # for a given wallet that contains multiple addresses.)
-        result = self.run_cli(f"{self.cli} query utxo --output-text --address {addr} {self.network}")
+        result = self.run_cli(
+            f"{self.cli} query utxo --output-text --address {addr} {self.network}"
+        )
         raw_utxos = result.stdout.split("\n")[2:]
 
         # Parse the UTXOs into a list of dict objects
@@ -513,7 +513,7 @@ class NodeCLI:
         else:
             self.logger.info(f"Signed transaction file saved to: {tx_signed_file}")
 
-    def generate_kes_keys(self, pool_name="pool", folder=None) -> Tuple[str, str]:
+    def generate_kes_keys(self, pool_name="pool", folder=None) -> tuple[str, str]:
         """Generate a new set of KES keys for a stake pool.
 
         KES == Key Evolving Signature
@@ -623,7 +623,7 @@ class NodeCLI:
 
         # Get the pool ID and return it.
         result = self.run_cli(
-            f"{self.cli} latest stake-pool id " f"--cold-verification-key-file {cold_vkey}"
+            f"{self.cli} latest stake-pool id --cold-verification-key-file {cold_vkey}"
         )
         pool_id = result.stdout
         self._dump_text_file(folder / (pool_name + ".id"), pool_id)
@@ -702,7 +702,7 @@ class NodeCLI:
         metadata_file_path = folder / f"{ticker}_metadata.json"
         self._dump_text_file(metadata_file_path, json.dumps(pool_metadata).strip())
         result = self.run_cli(
-            f"{self.cli} latest stake-pool metadata-hash " f"--pool-metadata-file {metadata_file_path}"
+            f"{self.cli} latest stake-pool metadata-hash --pool-metadata-file {metadata_file_path}"
         )
         metadata_hash = result.stdout.strip()
         return metadata_hash
@@ -786,13 +786,14 @@ class NodeCLI:
                 metadata_file = folder / "metadata_file_download.json"
                 self._download_file(pool_metadata_url, metadata_file)
                 result = self.run_cli(
-                    f"{self.cli} latest stake-pool metadata-hash " f"--pool-metadata-file {metadata_file}"
+                    f"{self.cli} latest stake-pool metadata-hash "
+                    f"--pool-metadata-file {metadata_file}"
                 )
                 pool_metadata_hash = result.stdout.strip()
 
             # Create the arg string for the pool cert.
             metadata_args = (
-                f"--metadata-url {pool_metadata_url} " f"--metadata-hash {pool_metadata_hash}"
+                f"--metadata-url {pool_metadata_url} --metadata-hash {pool_metadata_hash}"
             )
 
         # Create the relay arg string. Basically, we need a port and host arg
@@ -801,9 +802,7 @@ class NodeCLI:
         # use a list of dictionaries where each dict represents a relay.
         relay_args = ""
         for relay in pool_relays:
-            if "ipv4" in relay["host-type"]:
-                host_arg = f"--pool-relay-ipv4 {relay['host']}"
-            elif "ipv6" in relay["host-type"]:
+            if "ipv4" in relay["host-type"] or "ipv6" in relay["host-type"]:
                 host_arg = f"--pool-relay-ipv4 {relay['host']}"
             elif "single" in relay["host-type"]:
                 host_arg = f"--single-host-pool-relay {relay['host']}"
@@ -830,7 +829,7 @@ class NodeCLI:
             f"--vrf-verification-key-file {pool_vrf_key} "
             f"--pool-pledge {pool_pledge} "
             f"--pool-cost {pool_cost} "
-            f"--pool-margin {pool_margin/100} "
+            f"--pool-margin {pool_margin / 100} "
             f"--pool-reward-account-verification-key-file {pool_reward_vkey} "
             f"{owner_vkey_args} {relay_args} {metadata_args} "
             f"{self.network} --out-file {pool_cert_path}"
@@ -916,7 +915,7 @@ class NodeCLI:
             folder.mkdir(parents=True, exist_ok=True)
 
         # Get the network genesis parameters
-        with open(genesis_file, "r") as genfile:
+        with open(genesis_file) as genfile:
             genesis_parameters = json.load(genfile)
         epoch_length = genesis_parameters.get("epochLength")
         e_max = genesis_parameters["protocolParams"].get("eMax")
@@ -1272,7 +1271,7 @@ class NodeCLI:
 
         # Submit the transaction
         result = self.run_cli(
-            f"{self.cli} latest transaction submit " f"--tx-file {signed_tx_file} {self.network}"
+            f"{self.cli} latest transaction submit --tx-file {signed_tx_file} {self.network}"
         )
 
         if "txhash" not in result.stdout:
@@ -1678,7 +1677,7 @@ class NodeCLI:
             The stake pool id.
         """
         result = self.run_cli(
-            f"{self.cli} latest stake-pool id " f"--cold-verification-key-file {cold_vkey}"
+            f"{self.cli} latest stake-pool id --cold-verification-key-file {cold_vkey}"
         )
         pool_id = result.stdout
         return pool_id
@@ -1716,7 +1715,7 @@ class NodeCLI:
         elif next_epoch:
             flag = "--next "
         if flag == "":
-            raise NodeCLIError(f"Must set current_epoch or next_epoch argument to True.")
+            raise NodeCLIError("Must set current_epoch or next_epoch argument to True.")
 
         result = self.run_cli(
             f"{self.cli} query leadership-schedule {self.network} "
@@ -1926,7 +1925,7 @@ class NodeCLI:
             folder.mkdir(parents=True, exist_ok=True)
 
         # Open the private key file to check its format.
-        prvkey = open(itn_prv_key, "r").read()
+        prvkey = open(itn_prv_key).read()
 
         # Convert the private key
         skey_file = folder / (Path(itn_prv_key).stem + "_shelley_staking.skey")
@@ -1985,7 +1984,7 @@ class NodeCLI:
             Rewards balance in lovelaces.
         """
         result = self.run_cli(
-            f"{self.cli} query stake-address-info --address " f"{stake_addr} {self.network}"
+            f"{self.cli} query stake-address-info --address {stake_addr} {self.network}"
         )
         if "Failed" in result.stdout:
             raise NodeCLIError(result.stdout)
@@ -2049,9 +2048,9 @@ class NodeCLI:
         if min_fee > bal:
             raise NodeCLIError(
                 f"Transaction failed due to insufficient funds. "
-                f"Account {from_addr} cannot send {bal/1_000_000} ADA plus "
-                f"fees of {min_fee/1_000_000} ADA to account {to_addr} "
-                f"because it only contains {bal/1_000_000.} ADA."
+                f"Account {from_addr} cannot send {bal / 1_000_000} ADA plus "
+                f"fees of {min_fee / 1_000_000} ADA to account {to_addr} "
+                f"because it only contains {bal / 1_000_000.0} ADA."
             )
             # Maybe this should fail more gracefully, but higher level logic
             # can also just catch the error and handle it.
@@ -2146,7 +2145,7 @@ class NodeCLI:
 
         # Submit the transaction
         result = self.run_cli(
-            f"{self.cli} latest transaction policyid " f" --script-file {script_path}"
+            f"{self.cli} latest transaction policyid  --script-file {script_path}"
         )
         return result.stdout
 
@@ -2303,7 +2302,7 @@ class NodeCLI:
         quantity = abs(quantity)
 
         # Convert asset name to hex
-        asset_name = "".join("{:02x}".format(c) for c in asset_name.encode("utf-8"))
+        asset_name = "".join(f"{c:02x}" for c in asset_name.encode("utf-8"))
 
         # Get the required UTxO(s) for the requested token.
         (
@@ -2359,7 +2358,7 @@ class NodeCLI:
                 output_str = f'--tx-out "{to_addr}+0{output_token_utxo_str}" '
             else:
                 output_str = (
-                    f'--tx-out "{to_addr}+0{output_token_utxo_str}" ' f'--tx-out "{from_addr}+0" '
+                    f'--tx-out "{to_addr}+0{output_token_utxo_str}" --tx-out "{from_addr}+0" '
                 )
                 use_ada_utxo = True
         else:
@@ -2568,7 +2567,7 @@ class NodeCLI:
 
         # Convert asset names to hex strings
         for n, name in enumerate(asset_names):
-            asset_names[n] = "".join("{:02x}".format(c) for c in name.encode("utf-8"))
+            asset_names[n] = "".join(f"{c:02x}" for c in name.encode("utf-8"))
 
         # Make sure all names are unique and the quantities match the names.
         # Giving a name is optional. So, if no names, one quantitiy value is
@@ -2790,7 +2789,7 @@ class NodeCLI:
 
         # Convert asset names to hex strings
         for n, name in enumerate(asset_names):
-            asset_names[n] = "".join("{:02x}".format(c) for c in name.encode("utf-8"))
+            asset_names[n] = "".join(f"{c:02x}" for c in name.encode("utf-8"))
 
         # Make sure all names are unique and the quantities match the names.
         # Giving a name is optional. So, if no names, one quantitiy value is
@@ -2830,7 +2829,7 @@ class NodeCLI:
         token_utxo_str = ""
         for i, asset in enumerate(output_tokens.keys()):
             sep = " + " if i != 0 else ""
-            burn_str += f"{sep}{-1*output_tokens[asset]} {asset}"
+            burn_str += f"{sep}{-1 * output_tokens[asset]} {asset}"
         for asset in return_tokens.keys():
             token_utxo_str += f" + {return_tokens[asset]} {asset}"
 

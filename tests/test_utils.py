@@ -1,4 +1,5 @@
 import pytest
+
 from cardano_tools import utils
 
 
@@ -31,7 +32,7 @@ def test_bech32_decode(test_vectors):
 
 
 def test_bad_bech32(bad_test_vectors):
-    assert (None, None) == utils.bech32_decode(bad_test_vectors[0])
-    assert (None, None) == utils.bech32_decode(bad_test_vectors[1])
-    assert (None, None) == utils.bech32_decode(bad_test_vectors[2])
-    assert (None, None) == utils.bech32_decode(bad_test_vectors[3])
+    assert utils.bech32_decode(bad_test_vectors[0]) == (None, None)
+    assert utils.bech32_decode(bad_test_vectors[1]) == (None, None)
+    assert utils.bech32_decode(bad_test_vectors[2]) == (None, None)
+    assert utils.bech32_decode(bad_test_vectors[3]) == (None, None)

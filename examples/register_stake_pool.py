@@ -1,6 +1,7 @@
-from cardano_tools import NodeCLI
-from pathlib import Path
 import logging
+from pathlib import Path
+
+from cardano_tools import NodeCLI
 
 # Setup logging
 logging.basicConfig(

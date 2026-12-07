@@ -34,7 +34,7 @@ def minimum_utxo(params, assets=[]) -> int:
     if params.get("utxoCostPerWord"):
         utxo_cost_word = params.get("utxoCostPerWord")
     else:
-        utxo_cost_word = 8*params.get("utxoCostPerByte")
+        utxo_cost_word = 8 * params.get("utxoCostPerByte")
     min_utxo = ada_only_utxo_size * utxo_cost_word
     if len(assets) == 0:
         return min_utxo
@@ -64,4 +64,4 @@ def minimum_utxo(params, assets=[]) -> int:
     )
 
 
-__all__ = ["minimum_utxo", "bech32_decode", "bech32_encode"]
+__all__ = ["bech32_decode", "bech32_encode", "minimum_utxo"]

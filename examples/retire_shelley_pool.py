@@ -1,5 +1,6 @@
-from cardano_tools import NodeCLI
 import logging
+
+from cardano_tools import NodeCLI
 
 # Setup logging
 logging.basicConfig(

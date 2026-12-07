@@ -1,12 +1,10 @@
 import json
-import os
-import pdb
 import time
 
 import pytest
 import requests
 
-from cardano_tools import WalletCLI, WalletHTTP, wallet_tools
+from cardano_tools import WalletCLI, WalletHTTP
 
 
 @pytest.fixture

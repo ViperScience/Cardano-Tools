@@ -18,7 +18,10 @@ from_addr = "addr_test1qp2fg770ddmqxxduasjsas39l5wwvwa04nj8ud95fde7f70k6tew7wrnx
 amt_ada = 10
 
 cli = NodeCLI(
-    path_to_cli, path_to_socket, working_dir, network="--testnet-magic 1"  # <-- for the testnet
+    path_to_cli,
+    path_to_socket,
+    working_dir,
+    network="--testnet-magic 1",  # <-- for the testnet
 )
 
 # Send the payment

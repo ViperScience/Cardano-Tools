@@ -1,7 +1,6 @@
 import json
 import logging
 import math
-import time
 
 from cardano_tools import WalletCLI, WalletHTTP
 
@@ -221,7 +220,7 @@ def wallet_demo(
     print("")
 
     print(f"Pool maintenance actions: {cw_api.pool_maintenance_actions()}")
-    print(f"Forcing stake pool garbage collection...")
+    print("Forcing stake pool garbage collection...")
     cw_api.trigger_pool_maintenance("gc_stake_pools")
     print("")
 
