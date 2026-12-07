@@ -1,8 +1,37 @@
+from importlib.metadata import PackageNotFoundError, version
+
 from . import utils
-from .cli_tools import NodeCLI
-from .node_tools import CardanoNode
-from .wallet_tools import WalletCLI, WalletHTTP
+from .cli_tools import (
+    LATEST_SUPPORTED_CLI_VERSION,
+    LATEST_SUPPORTED_NODE_VERSION,
+    CliResult,
+    LeaderSlot,
+    LeadershipScheduleNotReady,
+    NodeCLI,
+    NodeCLIError,
+    Tip,
+)
+from .node_tools import CardanoNode, CardanoNodeError
+from .wallet_tools import WalletCLI, WalletError, WalletHTTP
 
-__version__ = "2.0.0"
+try:
+    __version__ = version("cardano-tools")
+except PackageNotFoundError:  # pragma: no cover - running from a source tree
+    __version__ = "0.0.0"
 
-__all__ = ["CardanoNode", "NodeCLI", "WalletCLI", "WalletHTTP", "utils"]
+__all__ = [
+    "LATEST_SUPPORTED_CLI_VERSION",
+    "LATEST_SUPPORTED_NODE_VERSION",
+    "CardanoNode",
+    "CardanoNodeError",
+    "CliResult",
+    "LeaderSlot",
+    "LeadershipScheduleNotReady",
+    "NodeCLI",
+    "NodeCLIError",
+    "Tip",
+    "WalletCLI",
+    "WalletError",
+    "WalletHTTP",
+    "utils",
+]

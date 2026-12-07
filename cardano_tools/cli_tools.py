@@ -1,2934 +1,1722 @@
+"""Wrapper around ``cardano-cli``.
+
+Every command is executed as an argument list (never through a shell), with the
+node socket passed in the child's environment only, and every non-zero exit of
+``cardano-cli`` raises :class:`NodeCLIError`.
+"""
+
+from __future__ import annotations
+
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
-import sys
+import warnings
 from collections import namedtuple
-from datetime import datetime
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
+from typing import Any, Literal
 
-import requests
-
-# Cardano-Tools components
 from . import utils
 
-LATEST_SUPPORTED_CLI_VERSION = "10.11.0.0"
+PathLike = str | os.PathLike[str]
+
+#: The cardano-node release this package is tested against.
+LATEST_SUPPORTED_NODE_VERSION = "11.1.3"
+#: The cardano-cli version shipped with :data:`LATEST_SUPPORTED_NODE_VERSION`.
+LATEST_SUPPORTED_CLI_VERSION = "11.2.3.0"
+#: Era command group used for era-based commands (``cardano-cli <era> ...``).
+DEFAULT_ERA = "latest"
+#: Default subprocess timeout in seconds.
+DEFAULT_TIMEOUT = 60.0
+
+_HEX56 = re.compile(r"[0-9a-f]{56}")
+_TXID = re.compile(r"[0-9a-f]{64}")
+
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------------------------------- #
+# Results and errors
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class CliResult:
+    """The outcome of one ``cardano-cli`` invocation."""
+
+    args: list[str]
+    returncode: int
+    stdout: str
+    stderr: str
 
 
 class NodeCLIError(Exception):
-    pass
+    """``cardano-cli`` failed, or an operation could not be completed.
+
+    For CLI failures ``returncode`` and ``stderr`` are set and ``cli_args`` holds
+    the argument list (which never contains key material). Errors raised by the
+    package itself (for example insufficient funds) carry only a message and
+    have ``returncode`` set to ``None``.
+    """
+
+    def __init__(
+        self, args: Sequence[str] | str, returncode: int | None = None, stderr: str = ""
+    ) -> None:
+        if isinstance(args, str):
+            message = args
+            self.cli_args: list[str] = []
+        else:
+            self.cli_args = list(args)
+            message = f"cardano-cli exited with code {returncode}"
+            summary = _stderr_summary(stderr)
+            if summary:
+                message += f": {summary}"
+        self.returncode = returncode
+        self.stderr = stderr
+        super().__init__(message)
 
 
+class LeadershipScheduleNotReady(NodeCLIError):
+    """The next epoch's leadership schedule cannot be computed yet.
+
+    ``query leadership-schedule --next`` fails until the node's ledger tip is
+    within the forecast horizon of the next epoch (in practice, until roughly
+    the last 30% of the current epoch). Retry later.
+    """
+
+
+def _stderr_summary(stderr: str) -> str:
+    """First non-empty stderr line, plus the ``Error:`` line if it is a later one."""
+    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    summary = lines[0]
+    error_line = next((ln for ln in lines[1:] if ln.startswith("Error:")), None)
+    if error_line:
+        summary += " " + (error_line[:200] + "..." if len(error_line) > 200 else error_line)
+    return summary
+
+
+# Stable markers in the stderr of ``query leadership-schedule --next`` when it is
+# asked too early in the epoch (captured from cardano-cli 11.2.3.0, see
+# tests/fixtures/cli/leadership_schedule_next_not_ready.stderr).
+_NOT_READY_MARKERS = ("PastHorizon",)
+
+
+# --------------------------------------------------------------------------- #
+# Typed results
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class Tip:
+    """The node's current tip (``cardano-cli query tip``)."""
+
+    slot: int
+    epoch: int
+    era: str
+    block: int
+    hash: str
+    sync_progress: float  # 0..100
+    slot_in_epoch: int | None
+    slots_to_epoch_end: int | None
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Tip:
+        def opt_int(key: str) -> int | None:
+            return int(data[key]) if data.get(key) is not None else None
+
+        return cls(
+            slot=int(data["slot"]),
+            epoch=int(data["epoch"]),
+            era=str(data["era"]),
+            block=int(data["block"]),
+            hash=str(data["hash"]),
+            sync_progress=float(data["syncProgress"]),
+            slot_in_epoch=opt_int("slotInEpoch"),
+            slots_to_epoch_end=opt_int("slotsToEpochEnd"),
+        )
+
+
+@dataclass(frozen=True)
+class LeaderSlot:
+    """A slot in which the pool is elected to forge a block."""
+
+    slot: int
+    time: datetime  # timezone-aware UTC
+
+
+def _parse_utc(text: str) -> datetime:
+    # Python 3.10's fromisoformat does not accept a trailing "Z".
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def validate_pool_id(pool_id: str) -> str:
+    """Return ``pool_id`` if it is 56 lowercase hex chars or a valid bech32 ``pool1...``.
+
+    Raises
+    ------
+    ValueError
+        If the pool ID is in neither format.
+    """
+    if not isinstance(pool_id, str):
+        raise ValueError(f"Invalid pool ID: {pool_id!r}")
+    if _HEX56.fullmatch(pool_id):
+        return pool_id
+    if pool_id.startswith("pool1"):
+        hrp, data = utils.bech32_decode(pool_id)
+        if hrp == "pool" and data is not None and len(data) == 28:
+            return pool_id
+    raise ValueError(f"Invalid pool ID: {pool_id!r} (expected 56 hex chars or bech32 pool1...)")
+
+
+def _normalize_network(network: str | Sequence[str]) -> list[str]:
+    parts = network.split() if isinstance(network, str) else [str(p) for p in network]
+    if parts == ["--mainnet"]:
+        return parts
+    if len(parts) == 2 and parts[0] == "--testnet-magic" and parts[1].isdigit():
+        return parts
+    raise ValueError(
+        f"Invalid network {network!r}: use '--mainnet' or '--testnet-magic <N>' "
+        "(as a string or a list)."
+    )
+
+
+def _ada_to_lovelace(ada: float | int | str | Decimal) -> int:
+    return int(Decimal(str(ada)) * 1_000_000)
+
+
+def _hex_name(name: str | None) -> str:
+    return (name or "").encode("utf-8").hex()
+
+
+def _value_str(lovelace: int, tokens: dict[str, int] | None = None) -> str:
+    """Build a CLI multi-asset value: ``"<lovelace> + <n> <policy>.<name> + ..."``."""
+    value = str(int(lovelace))
+    for asset, amount in (tokens or {}).items():
+        value += f" + {int(amount)} {asset}"
+    return value
+
+
+def _tx_out(addr: str, lovelace: int, tokens: dict[str, int] | None = None) -> list[str]:
+    return ["--tx-out", f"{addr}+{_value_str(lovelace, tokens)}"]
+
+
+def _tx_ins(utxos: Iterable[dict[str, Any]]) -> list[str]:
+    args: list[str] = []
+    for utxo in utxos:
+        args += ["--tx-in", f"{utxo['TxHash']}#{utxo['TxIx']}"]
+    return args
+
+
+LegacyResult = namedtuple("LegacyResult", "stdout, stderr")
+
+
+# --------------------------------------------------------------------------- #
+# NodeCLI
+# --------------------------------------------------------------------------- #
 class NodeCLI:
+    """Run ``cardano-cli`` commands against one node socket and network.
+
+    Parameters
+    ----------
+    binary_path : str or PathLike
+        Path to the ``cardano-cli`` executable.
+    socket_path : str or PathLike
+        Path to the node socket. Passed to each child process through its own
+        environment; ``os.environ`` is never modified.
+    working_dir : str or PathLike
+        Directory for generated files (created if missing).
+    network : str or list of str, optional
+        ``"--mainnet"`` (default), ``"--testnet-magic 1"`` or
+        ``["--testnet-magic", "1"]``.
+    check_version : bool, optional
+        Compare the CLI version with :data:`LATEST_SUPPORTED_CLI_VERSION` and log
+        a warning on mismatch or failure (never raises). Default True.
+    ttl_buffer : int, optional
+        Slots added to the tip to compute a transaction's validity upper bound.
+    era : str, optional
+        Era command group for era-based commands: ``"latest"`` (default) or an
+        explicit era such as ``"conway"``. Legacy ``"--<era>-era"`` flags are
+        accepted with a ``DeprecationWarning`` and mapped to ``"latest"``.
+    """
+
     def __init__(
         self,
-        binary_path,
-        socket_path,
-        working_dir,
-        ttl_buffer=1000,
-        network="--mainnet",
-        era="--babbage-era",
-    ):
-        self.logger = logging.getLogger(__name__)
-
-        # Debug flag -- may be set after object initialization.
-        self.debug = False
-
-        # Set the socket path, it must be set as an environment variable.
-        # Set this first because its used during setup.
-        self.socket = socket_path
-
-        # Set the path to the CLI and verify it works. An exception will be
-        # thrown if the command is not found.
-        self.cli = binary_path
-        self.check_node_version()
-
-        # Set the working directory and make sure it exists.
+        binary_path: PathLike,
+        socket_path: PathLike,
+        working_dir: PathLike,
+        *,
+        network: str | Sequence[str] = "--mainnet",
+        check_version: bool = True,
+        ttl_buffer: int = 1000,
+        era: str = DEFAULT_ERA,
+    ) -> None:
+        self.logger = logger
+        self.cli = str(binary_path)
+        self.socket = str(socket_path)
         self.working_dir = Path(working_dir)
         self.working_dir.mkdir(parents=True, exist_ok=True)
-
-        self.ttl_buffer = ttl_buffer
-        self.network = network
+        self.network = _normalize_network(network)
+        self.ttl_buffer = int(ttl_buffer)
+        if era.startswith("--"):
+            warnings.warn(
+                f"era={era!r}: era flags are no longer used by cardano-cli; "
+                f"using the {DEFAULT_ERA!r} era command group instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            era = DEFAULT_ERA
         self.era = era
-        self.protocol_parameters = None
+        self.protocol_parameters: dict[str, Any] | None = None
+        if check_version:
+            self.check_node_version()
 
-        self.logger = logging.getLogger(__name__)
+    # ----------------------------------------------------------------- core
+    def _exec(
+        self,
+        argv: list[str],
+        *,
+        check: bool,
+        timeout: float | None,
+        input: str | None,
+    ) -> CliResult:
+        env = {**os.environ, "CARDANO_NODE_SOCKET_PATH": self.socket}
+        self.logger.debug("CMD: %s", argv)
+        try:
+            proc = subprocess.run(
+                argv,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                input=input,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise NodeCLIError(argv, -1, f"Timed out after {timeout} s") from exc
+        result = CliResult(argv, proc.returncode, proc.stdout.strip(), proc.stderr.strip())
+        self.logger.debug("rc=%s stderr=%r", result.returncode, result.stderr[:500])
+        if check and proc.returncode != 0:
+            raise NodeCLIError(result.args, proc.returncode, result.stderr)
+        return result
 
-    def check_node_version(self):
-        res = self.run_cli(f"{self.cli} --version")
-        if res.stdout.split(" ")[1] != LATEST_SUPPORTED_CLI_VERSION:
-            self.logger.warning("Unsupported cardano-node version.")
+    def _run(
+        self,
+        args: Sequence[str | os.PathLike[str]],
+        *,
+        check: bool = True,
+        timeout: float | None = DEFAULT_TIMEOUT,
+        input: str | None = None,
+    ) -> CliResult:
+        """Run ``cardano-cli *args``.
 
-    def run_cli(self, cmd):
-        os.environ["CARDANO_NODE_SOCKET_PATH"] = self.socket
-        result = subprocess.run(shlex.split(cmd), capture_output=True)
-        stdout = result.stdout.decode().strip()
-        stderr = result.stderr.decode().strip()
-        self.logger.debug(f'CMD: "{cmd}"')
-        self.logger.debug(f'stdout: "{stdout}"')
-        self.logger.debug(f'stderr: "{stderr}"')
-        ResultType = namedtuple("Result", "stdout, stderr")
-        return ResultType(stdout, stderr)
-
-    def _load_text_file(self, fpath):
-        text = open(fpath).read()
-        return text
-
-    def _dump_text_file(self, fpath, datastr):
-        with open(fpath, "w") as outfile:
-            outfile.write(datastr)
-
-    def _download_file(self, url, fpath):
-        download = requests.get(url)
-        with open(fpath, "wb") as download_file:
-            download_file.write(download.content)
-
-    def _cleanup_file(self, fpath):
-        os.remove(fpath)
-
-    def get_protocol_parameters(self):
-        """Load the protocol parameters which are needed for creating
-        transactions.
+        Raises :class:`NodeCLIError` on a non-zero exit when ``check`` is true.
+        Anything passed as ``input`` (for example key material) goes to stdin
+        only and is never logged.
         """
-        if self.protocol_parameters is None:
-            stdout, stderr = self.run_cli(f"{self.cli} query protocol-parameters {self.network} ")
-            self.protocol_parameters = json.loads(stdout)
+        argv = [self.cli, *(str(a) for a in args)]
+        return self._exec(argv, check=check, timeout=timeout, input=input)
+
+    def _run_json(self, args: Sequence[str | os.PathLike[str]], **kwargs: Any) -> Any:
+        result = self._run(args, **kwargs)
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise NodeCLIError(
+                result.args, result.returncode, f"Unparseable output: {result.stdout[:200]}"
+            ) from exc
+
+    def run_cli(self, cmd: str) -> LegacyResult:
+        """Deprecated: run a command given as one string (including the binary).
+
+        Use the typed methods instead. The string is split with shell rules and
+        executed without a shell; the socket is passed per call. Raises
+        :class:`NodeCLIError` on failure (unlike 2.x).
+        """
+        warnings.warn(
+            "NodeCLI.run_cli(str) is deprecated; use the NodeCLI methods instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        # The only place a command string is parsed: kept for external callers.
+        argv = shlex.split(cmd)
+        result = self._exec(argv, check=True, timeout=DEFAULT_TIMEOUT, input=None)
+        return LegacyResult(result.stdout, result.stderr)
+
+    def _era(self, *args: str | os.PathLike[str]) -> list[str | os.PathLike[str]]:
+        return [self.era, *args]
+
+    def _folder(self, folder: PathLike | None) -> Path:
+        if folder is None:
+            return self.working_dir
+        path = Path(folder)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @staticmethod
+    def _cleanup_file(fpath: PathLike) -> None:
+        Path(fpath).unlink(missing_ok=True)
+
+    def check_node_version(self) -> str | None:
+        """Return the CLI version string; log a warning if it is not the tested one."""
+        try:
+            version = self._run(["--version"]).stdout.split()[1]
+        except (NodeCLIError, OSError, IndexError) as exc:
+            self.logger.warning("Could not determine the cardano-cli version: %s", exc)
+            return None
+        if version != LATEST_SUPPORTED_CLI_VERSION:
+            self.logger.warning(
+                "cardano-cli %s is not the tested version %s (cardano-node %s).",
+                version,
+                LATEST_SUPPORTED_CLI_VERSION,
+                LATEST_SUPPORTED_NODE_VERSION,
+            )
+        return version
+
+    # -------------------------------------------------------------- queries
+    def get_protocol_parameters(self, refresh: bool = False) -> dict[str, Any]:
+        """Return (and cache) the current protocol parameters."""
+        if self.protocol_parameters is None or refresh:
+            self.protocol_parameters = self._run_json(
+                ["query", "protocol-parameters", *self.network, "--output-json"]
+            )
         return self.protocol_parameters
 
-    def save_protocol_parameters(self, outfile: str):
-        """Saves the protocol parameters to the specified file"""
-        self.run_cli(f"{self.cli} query protocol-parameters {self.network} --out-file {outfile}")
+    def save_protocol_parameters(self, outfile: PathLike) -> str:
+        """Save the protocol parameters (JSON) to ``outfile`` and return its path."""
+        Path(outfile).write_text(json.dumps(self.get_protocol_parameters(), indent=4))
+        return str(outfile)
 
-    def get_mempool_info(self) -> str:
-        """Returns information about the node's mempool."""
-        cmd = f"{self.cli} query tx-mempool info"
-        result = self.run_cli(cmd)
-        return result
+    def _protocol_params_file(self) -> str:
+        return self.save_protocol_parameters(self.working_dir / "protocol-parameters.json")
 
-    def get_mempool_next_tx(self) -> str:
-        """Gets the next transaction to be processed by the node."""
-        cmd = f"{self.cli} query tx-mempool next-tx"
-        result = self.run_cli(cmd)
-        return result
+    def get_mempool_info(self) -> dict[str, Any]:
+        """Return the node's mempool info (capacity, size, number of txs, slot)."""
+        return self._run_json(["query", "tx-mempool", *self.network, "info", "--output-json"])
+
+    def get_mempool_next_tx(self) -> dict[str, Any]:
+        """Return the next transaction in the mempool (``nextTx`` is None if empty)."""
+        return self._run_json(["query", "tx-mempool", *self.network, "next-tx", "--output-json"])
 
     def tx_in_mempool(self, transaction_id: str) -> bool:
-        """Returns True if the provided transaction is in the node's mempool."""
-        result = self.run_cli(f"{self.cli} query tx-mempool tx-exists {transaction_id}")
-        # TODO: Parse output
-        return result.stdout
+        """Return True if the transaction is in the node's mempool."""
+        if not _TXID.fullmatch(transaction_id):
+            raise ValueError(f"Invalid transaction ID: {transaction_id!r}")
+        data = self._run_json(
+            ["query", "tx-mempool", *self.network, "tx-exists", transaction_id, "--output-json"]
+        )
+        return bool(data["exists"])
 
     def get_min_utxo(self) -> int:
-        """Get the minimum ADA only UTxO size."""
+        """Get the minimum ADA-only UTxO size (lovelace)."""
         return utils.minimum_utxo(self.get_protocol_parameters())
 
-    def cli_tip_query(self):
-        """Query the node for the current tip of the blockchain.
-        Returns all the info from the query.
-        """
-        cmd = f"{self.cli} query tip {self.network}"
-        result = self.run_cli(cmd)
-        if "slot" not in result.stdout:
-            raise NodeCLIError(result.stderr)
-        vals = json.loads(result.stdout)
-        return vals
+    def tip(self) -> Tip:
+        """Query the node's current tip."""
+        return Tip.from_json(self._run_json(["query", "tip", *self.network, "--output-json"]))
+
+    def cli_tip_query(self) -> dict[str, Any]:
+        """Deprecated: raw ``query tip`` JSON. Use :meth:`tip`."""
+        warnings.warn("cli_tip_query() is deprecated; use tip().", DeprecationWarning, stacklevel=2)
+        return self._run_json(["query", "tip", *self.network, "--output-json"])
+
+    def _synced_tip(self) -> Tip:
+        tip = self.tip()
+        if tip.sync_progress < 100.0:
+            self.logger.warning("Node not fully synced (%.2f%%)!", tip.sync_progress)
+        return tip
 
     def get_sync_progress(self) -> float:
-        """Query the node for the sync progress."""
-        vals = self.cli_tip_query()
-        return float(vals["syncProgress"])
+        """Query the node for the sync progress (0..100)."""
+        return self.tip().sync_progress
 
     def get_epoch(self) -> int:
         """Query the node for the current epoch."""
-        vals = self.cli_tip_query()
-        if float(vals["syncProgress"]) != 100.0:
-            self.logger.warning("Node not fully synced!")
-        return vals["epoch"]
+        return self._synced_tip().epoch
 
     def get_slot(self) -> int:
         """Query the node for the current slot."""
-        vals = self.cli_tip_query()
-        if float(vals["syncProgress"]) != 100.0:
-            self.logger.warning("Node not fully synced!")
-        return vals["slot"]
+        return self._synced_tip().slot
 
-    def get_era(self) -> int:
-        """Query the node for the current era."""
-        vals = self.cli_tip_query()
-        if float(vals["syncProgress"]) != 100.0:
-            self.logger.warning("Node not fully synced!")
-        return vals["era"]
+    def get_era(self) -> str:
+        """Query the node for the current era name (e.g. ``"Conway"``)."""
+        return self._synced_tip().era
 
     def get_tip(self) -> int:
-        """Query the node for the current tip of the blockchain."""
-        vals = self.cli_tip_query()
-        if float(vals["syncProgress"]) != 100.0:
-            self.logger.warning("Node not fully synced!")
-        return vals["slot"]
+        """Query the node for the slot number of the current tip."""
+        return self._synced_tip().slot
 
-    def make_address(self, name, folder=None) -> str:
-        """Create an address and the corresponding payment and staking keys."""
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
+    # ------------------------------------------------------- keys/addresses
+    def make_address(self, name: str, folder: PathLike | None = None) -> str:
+        """Create payment and stake key pairs plus their addresses; return the payment address."""
+        folder = self._folder(folder)
+        payment_vkey = folder / f"{name}.vkey"
+        payment_skey = folder / f"{name}.skey"
+        stake_vkey = folder / f"{name}_stake.vkey"
+        stake_skey = folder / f"{name}_stake.skey"
+        payment_addr = folder / f"{name}.addr"
+        stake_addr = folder / f"{name}_stake.addr"
 
-        payment_vkey = folder / (name + ".vkey")
-        payment_skey = folder / (name + ".skey")
-        stake_vkey = folder / (name + "_stake.vkey")
-        stake_skey = folder / (name + "_stake.skey")
-        payment_addr = folder / (name + ".addr")
-        stake_addr = folder / (name + "_stake.addr")
+        self._run(
+            ["address", "key-gen", "--verification-key-file", payment_vkey,
+             "--signing-key-file", payment_skey]
+        )  # fmt: skip
+        self._run(
+            self._era("stake-address", "key-gen", "--verification-key-file", stake_vkey,
+                      "--signing-key-file", stake_skey)
+        )  # fmt: skip
+        self._run(
+            ["address", "build", "--payment-verification-key-file", payment_vkey,
+             "--stake-verification-key-file", stake_vkey, "--out-file", payment_addr,
+             *self.network]
+        )  # fmt: skip
+        self._run(
+            self._era("stake-address", "build", "--stake-verification-key-file", stake_vkey,
+                      "--out-file", stake_addr, *self.network)
+        )  # fmt: skip
+        return payment_addr.read_text().strip()
 
-        # Generate payment key pair.
-        self.run_cli(
-            f"{self.cli} address key-gen "
-            f"--verification-key-file {payment_vkey} "
-            f"--signing-key-file {payment_skey}"
-        )
+    def get_key_hash(self, vkey_path: PathLike) -> str:
+        """Return the hash of a payment verification key file."""
+        return self._run(
+            ["address", "key-hash", "--payment-verification-key-file", vkey_path]
+        ).stdout
 
-        # Generate stake key pair.
-        self.run_cli(
-            f"{self.cli} latest stake-address key-gen "
-            f"--verification-key-file {stake_vkey} "
-            f"--signing-key-file {stake_skey}"
-        )
+    # ----------------------------------------------------------------- UTxO
+    def get_utxos(self, addr: str, filter: str | None = None) -> list[dict[str, Any]]:
+        """Return the UTxOs at ``addr`` as a list of dicts.
 
-        # Create the payment address.
-        self.run_cli(
-            f"{self.cli} address build "
-            f"--payment-verification-key-file {payment_vkey} "
-            f"--stake-verification-key-file {stake_vkey} "
-            f"--out-file {payment_addr} {self.network}"
-        )
-
-        # Create the staking address.
-        self.run_cli(
-            f"{self.cli} latest stake-address build "
-            f"--stake-verification-key-file {stake_vkey} "
-            f"--out-file {stake_addr} {self.network}"
-        )
-
-        # Read the file and return the payment address.
-        addr = self._load_text_file(payment_addr).strip()
-        return addr
-
-    def get_key_hash(self, vkey_path) -> str:
-        """Generate a public key hash from a verification key file.
-
-        Parameters
-        ----------
-        vkey_path : str, Path
-            Path to the verification key file.
-
-        Returns
-        -------
-        str
-            The key hash.
-        """
-        result = self.run_cli(
-            f"{self.cli} address key-hash --payment-verification-key-file {vkey_path}"
-        )
-        return result.stdout
-
-    def get_utxos(self, addr, filter=None) -> list:
-        """Query the list of UTXOs for a given address and parse the output.
-        The returned data is formatted as a list of dict objects.
+        Each dict has ``"TxHash"`` (str), ``"TxIx"`` (int), ``"Lovelace"`` (int)
+        and one ``"<policy_id>.<asset_name_hex>"`` (or ``"<policy_id>"`` for an
+        empty asset name) key per native asset with its quantity (int).
 
         Parameters
         ----------
         addr : str
-            Address for which to find the UTXOs.
+            Address for which to find the UTxOs.
         filter : str, optional
-            Filter the UTXOs based on a token ID. If "Lovelace" is passed to
-            the filter, UTXOs containing ONLY lovelace will be returned.
-
-        Returns
-        -------
-        list
-            List of UTXOs parsed into dictionary objects.
+            ``"Lovelace"`` returns only ADA-only UTxOs; any other value returns
+            only UTxOs containing that asset key.
         """
-
-        # Query the UTXOs for the given address (this will not get everything
-        # for a given wallet that contains multiple addresses.)
-        result = self.run_cli(
-            f"{self.cli} query utxo --output-text --address {addr} {self.network}"
-        )
-        raw_utxos = result.stdout.split("\n")[2:]
-
-        # Parse the UTXOs into a list of dict objects
-        utxos = []
-        for utxo_line in raw_utxos:
-            vals = utxo_line.split()
-            utxo_dict = {
-                "TxHash": vals[0],
-                "TxIx": vals[1],
-                "Lovelace": vals[2],
-            }
-
-            # Extra tokens will be separated by a "+" sign.
-            extra = [i for i, j in enumerate(vals) if j == "+"]
-            for i in extra:
-                if "TxOutDatum" in vals[i + 1]:
-                    continue
-                asset = vals[i + 2]
-                amt = vals[i + 1]
-                if asset in utxo_dict:
-                    utxo_dict[asset] += amt
-                else:
-                    utxo_dict[asset] = amt
-            utxos.append(utxo_dict)
-
-        # Filter utxos
-        if filter is not None:
-            if filter == "Lovelace":
-                utxos = [utxo for utxo in utxos if filter in utxo and len(utxo.keys()) == 3]
-            else:
-                utxos = [utxo for utxo in utxos if filter in utxo]
-
+        data = self._run_json(["query", "utxo", "--address", addr, *self.network, "--output-json"])
+        utxos = [self._parse_utxo(ref, entry) for ref, entry in data.items()]
+        if filter == "Lovelace":
+            utxos = [u for u in utxos if len(u) == 3]
+        elif filter is not None:
+            utxos = [u for u in utxos if filter in u]
         return utxos
 
-    def query_balance(self, addr) -> int:
-        """Query an address balance in lovelace."""
-        total = 0
-        utxos = self.get_utxos(addr)
-        for utxo in utxos:
-            total += int(utxo["Lovelace"])
-        return total
+    @staticmethod
+    def _parse_utxo(ref: str, entry: dict[str, Any]) -> dict[str, Any]:
+        tx_hash, tx_ix = ref.split("#")
+        utxo: dict[str, Any] = {"TxHash": tx_hash, "TxIx": int(tx_ix), "Lovelace": 0}
+        for policy, assets in entry.get("value", {}).items():
+            if policy == "lovelace":
+                utxo["Lovelace"] = int(assets)
+                continue
+            for name, qty in assets.items():
+                key = f"{policy}.{name}" if name else policy
+                utxo[key] = utxo.get(key, 0) + int(qty)
+        return utxo
 
+    def query_balance(self, addr: str) -> int:
+        """Query an address balance in lovelace."""
+        return sum(utxo["Lovelace"] for utxo in self.get_utxos(addr))
+
+    # ----------------------------------------------------------------- fees
     def calc_min_fee(
         self,
-        tx_draft,
-        tx_in_count,
-        tx_out_count,
-        witness_count,
-        byron_witness_count=0,
+        tx_draft: PathLike,
+        tx_in_count: int | None = None,
+        tx_out_count: int | None = None,
+        witness_count: int = 1,
+        byron_witness_count: int = 0,
     ) -> int:
-        """Calculate the minimum fee in lovelaces for the transaction.
+        """Calculate the minimum fee (lovelace) for a draft transaction.
 
-        Parameters
-        ----------
-        tx_draft : str, Path
-            Path to draft transaction file.
-        tx_in_count : int
-            The number of UTXOs being spent.
-        tx_out_count : int
-            The number of output UTXOs.
-        witness_count : int
-            The number of transaction signing keys.
-        byron_witness_count : int, optional
-            Number of Byron witnesses (defaults to 0).
-
-        Returns
-        -------
-        int
-            The minimum fee in lovelaces.
+        ``tx_in_count`` and ``tx_out_count`` are accepted for compatibility but
+        ignored: cardano-cli derives them from the transaction body.
         """
-        params_filepath = os.path.join(self.working_dir, "params.json")
-        self.save_protocol_parameters(params_filepath)
-        result = self.run_cli(
-            f"{self.cli} latest transaction calculate-min-fee "
-            f"--tx-body-file {tx_draft} "
-            f"--tx-in-count {tx_in_count} "
-            f"--tx-out-count {tx_out_count} "
-            f"--witness-count {witness_count} "
-            f"--byron-witness-count {byron_witness_count} "
-            f"--protocol-params-file {params_filepath}"
+        data = self._run_json(
+            self._era(
+                "transaction", "calculate-min-fee", "--tx-body-file", tx_draft,
+                "--protocol-params-file", self._protocol_params_file(),
+                "--witness-count", str(witness_count),
+                "--byron-witness-count", str(byron_witness_count),
+                "--output-json",
+            )
+        )  # fmt: skip
+        return int(data["fee"])
+
+    def _build_raw(self, args: list[str], ttl: int, fee: int, out_file: PathLike) -> None:
+        self._run(
+            self._era("transaction", "build-raw", *args, "--invalid-hereafter", str(ttl),
+                      "--fee", str(fee), "--out-file", out_file)
+        )  # fmt: skip
+
+    def _ttl(self) -> int:
+        return self.get_tip() + self.ttl_buffer
+
+    @staticmethod
+    def _tx_name(prefix: str) -> str:
+        return datetime.now().strftime(f"{prefix}_%Y-%m-%d_%Hh%Mm%Ss_%f")
+
+    def _insufficient(self, addr: str, cost: int, available: int) -> NodeCLIError:
+        return NodeCLIError(
+            f"Transaction failed due to insufficient funds. Account {addr} cannot pay "
+            f"transaction costs of {cost / 1_000_000} ADA because it only contains "
+            f"{available / 1_000_000} ADA."
         )
-        min_fee = json.loads(result.stdout)["fee"]
-        return min_fee
 
-    def send_payment(self, amt, to_addr, from_addr, key_file, offline=False, cleanup=True):
-        """Send ADA from one address to another.
+    def _submit_or_keep(self, tx_signed_file: PathLike, offline: bool, cleanup: bool) -> str:
+        if offline:
+            self.logger.info("Signed transaction file saved to: %s", tx_signed_file)
+            return str(tx_signed_file)
+        return self.submit_transaction(tx_signed_file, cleanup)
 
-        Parameters
-        ----------
-        amt : float
-            Amount of ADA to send (before fee).
-        to_addr : str
-            Address to send the ADA to.
-        from_addr : str
-            Address to send the ADA from.
-        key_file : str or Path
-            Path to the send address signing key file.
-        offline: bool, optional
-            Flag to indicate if the transactions is being generated offline.
-            If true (defaults to false), the transaction file is signed but
-            not sent.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
+    # ------------------------------------------------------- payments
+    def send_payment(
+        self,
+        amt: float,
+        to_addr: str,
+        from_addr: str,
+        key_file: PathLike,
+        offline: bool = False,
+        cleanup: bool = True,
+    ) -> str:
+        """Send ``amt`` ADA from ``from_addr`` to ``to_addr``.
+
+        Returns the transaction ID if submitted, otherwise the signed tx file path.
         """
-        payment = amt * 1_000_000  # ADA to Lovelaces
-
-        # Build the transaction
         tx_raw_file = self.build_raw_transaction(
             from_addr,
             witness_count=1,
             receive_addrs=[to_addr],
-            payments=[payment],
-            certs=None,
-            deposits=0,
-            folder=None,
+            payments=[_ada_to_lovelace(amt)],
             cleanup=cleanup,
         )
-
-        # Sign the transaction with the signing key
-        tx_signed_file = self.sign_transaction(tx_raw_file, [key_file])
-
-        # Delete the intermediate transaction files if specified.
-        if cleanup:
-            self._cleanup_file(tx_raw_file)
-
-        # Submit the transaction
-        if not offline:
-            self.submit_transaction(tx_signed_file, cleanup)
-        else:
-            self.logger.info(f"Signed transaction file saved to: {tx_signed_file}")
+        try:
+            tx_signed_file = self.sign_transaction(tx_raw_file, [key_file])
+        finally:
+            if cleanup:
+                self._cleanup_file(tx_raw_file)
+        return self._submit_or_keep(tx_signed_file, offline, cleanup)
 
     def register_stake_address(
         self,
-        addr,
-        stake_vkey_file,
-        stake_skey_file,
-        pmt_skey_file,
-        offline=False,
-        cleanup=True,
-    ):
-        """Register a stake address in the blockchain.
+        addr: str,
+        stake_vkey_file: PathLike,
+        stake_skey_file: PathLike,
+        pmt_skey_file: PathLike,
+        offline: bool = False,
+        cleanup: bool = True,
+    ) -> str:
+        """Register a stake address (deposit from the current protocol parameters).
 
-        Parameters
-        ----------
-        addr : str
-            Address of the staking key being registered.
-        stake_vkey_file : str or Path
-            Path to the staking verification key.
-        stake_skey_file : str or Path
-            Path to the staking signing key.
-        pmt_skey_file : str or Path
-            Path to the payment signing key.
-        offline: bool, optional
-            Flag to indicate if the transactions is being generated offline.
-            If true (defaults to false), the transaction file is signed but
-            not sent.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
+        Returns the transaction ID if submitted, otherwise the signed tx file path.
         """
-
-        # Build a transaction name
-        tx_name = datetime.now().strftime("reg_stake_key_%Y-%m-%d_%Hh%Mm%Ss")
-
-        # Create a registration certificate
-        deposite_ada = 2
-        key_file_path = Path(stake_vkey_file)
-        stake_cert_path = key_file_path.parent / (key_file_path.stem + ".cert")
-        self.run_cli(
-            f"{self.cli} latest stake-address registration-certificate "
-            f"--stake-verification-key-file {stake_vkey_file} "
-            f"--key-reg-deposit-amt {deposite_ada * 1_000_000} "
-            f"--out-file {stake_cert_path}"
+        tx_name = self._tx_name("reg_stake_key")
+        deposit = int(self.get_protocol_parameters()["stakeAddressDeposit"])
+        stake_cert_path = self.working_dir / f"{Path(stake_vkey_file).stem}.cert"
+        self._run(
+            self._era("stake-address", "registration-certificate",
+                      "--stake-verification-key-file", stake_vkey_file,
+                      "--key-reg-deposit-amt", str(deposit), "--out-file", stake_cert_path)
+        )  # fmt: skip
+        ttl = self._ttl()
+        utxos = sorted(
+            self.get_utxos(addr, filter="Lovelace"), key=lambda u: u["Lovelace"], reverse=True
         )
-
-        # Determine the TTL
-        tip = self.get_tip()
-        ttl = tip + self.ttl_buffer
-
-        # Get a list of UTXOs and sort them in decending order by value.
-        utxos = self.get_utxos(addr)
-        if len(utxos) < 1:
+        if not utxos:
             raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. "
-                f"Account {addr} cannot pay transaction costs because "
-                "it does not contain any ADA."
+                f"Transaction failed due to insufficient funds. Account {addr} cannot pay "
+                "transaction costs because it does not contain any ADA-only UTxO."
             )
-        utxos.sort(key=lambda k: k["Lovelace"], reverse=True)
+        cert = ["--certificate-file", str(stake_cert_path)]
+        tx_draft_file = self.working_dir / f"{tx_name}.draft"
+        tx_raw_file = self.working_dir / f"{tx_name}.raw"
+        try:
+            selected: list[dict[str, Any]] = []
+            utxo_total = cost = min_fee = 0
+            for utxo in utxos:
+                selected.append(utxo)
+                utxo_total += utxo["Lovelace"]
+                self._build_raw(
+                    [*_tx_ins(selected), *_tx_out(addr, utxo_total), *cert],
+                    ttl, 999_999, tx_draft_file,
+                )  # fmt: skip
+                min_fee = self.calc_min_fee(tx_draft_file, witness_count=2)
+                cost = min_fee + deposit
+                if utxo_total > cost:
+                    break
+            if utxo_total < cost:
+                raise self._insufficient(addr, cost, utxo_total)
+            self._build_raw(
+                [*_tx_ins(selected), *_tx_out(addr, utxo_total - cost), *cert],
+                ttl, min_fee, tx_raw_file,
+            )  # fmt: skip
+            tx_signed_file = self.sign_transaction(tx_raw_file, [pmt_skey_file, stake_skey_file])
+        finally:
+            if cleanup:
+                self._cleanup_file(tx_draft_file)
+                self._cleanup_file(tx_raw_file)
+        return self._submit_or_keep(tx_signed_file, offline, cleanup)
 
-        # Ensure the parameters file exists
-        self.get_protocol_parameters()
-
-        # Iterate through the UTXOs until we have enough funds to cover the
-        # transaction. Also, create the tx_in string for the transaction.
-        tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-        utxo_total = 0
-        tx_in_str = ""
-        for idx, utxo in enumerate(utxos):
-            utxo_count = idx + 1
-            utxo_total += int(utxo["Lovelace"])
-            tx_in_str += f" --tx-in {utxo['TxHash']}#{utxo['TxIx']}"
-
-            # Build a transaction draft
-            self.run_cli(
-                f"{self.cli} latest transaction build-raw{tx_in_str} "
-                f"--tx-out {addr}+{utxo_total} --ttl {ttl} --fee 999999 "
-                f"--certificate-file {stake_cert_path} "
-                f"--out-file {tx_draft_file}"
-            )
-
-            # Calculate the minimum fee
-            min_fee = self.calc_min_fee(tx_draft_file, utxo_count, tx_out_count=1, witness_count=2)
-
-            # TX cost
-            cost = min_fee + self.protocol_parameters.get("stakeAddressDeposit")
-            if utxo_total > cost:
-                break
-
-        if utxo_total < cost:
-            cost_ada = cost / 1_000_000
-            utxo_total_ada = utxo_total / 1_000_000
-            raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. "
-                f"Account {addr} cannot pay transaction costs of {cost_ada} "
-                f"ADA because it only contains {utxo_total_ada} ADA."
-            )
-
-        # Build the transaction.
-        tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        self.run_cli(
-            f"{self.cli} latest transaction build-raw{tx_in_str} "
-            f"--tx-out {addr}+{utxo_total - cost} "
-            f"--ttl {ttl} --fee {min_fee} "
-            f"--certificate-file {stake_cert_path} "
-            f"--out-file {tx_raw_file}"
-        )
-
-        # Sign the transaction with both the payment and stake keys.
-        tx_signed_file = Path(self.working_dir) / (tx_name + ".signed")
-        self.run_cli(
-            f"{self.cli} latest transaction sign "
-            f"--tx-body-file {tx_raw_file} --signing-key-file {pmt_skey_file} "
-            f"--signing-key-file {stake_skey_file} {self.network} "
-            f"--out-file {tx_signed_file}"
-        )
-
-        # Delete the intermediate transaction files if specified.
-        if cleanup:
-            self._cleanup_file(tx_draft_file)
-            self._cleanup_file(tx_raw_file)
-
-        # Submit the transaction
-        if not offline:
-            self.submit_transaction(tx_signed_file, cleanup)
-        else:
-            self.logger.info(f"Signed transaction file saved to: {tx_signed_file}")
-
-    def generate_kes_keys(self, pool_name="pool", folder=None) -> tuple[str, str]:
-        """Generate a new set of KES keys for a stake pool.
-
-        KES == Key Evolving Signature
-
-        Parameters
-        ----------
-        pool_name : str
-            Pool name for file/certificate naming.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
-
-        Returns
-        _______
-        (str, str)
-            Paths to the new verification and signing KES key files.
-        """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Generate the KES Key pair
-        kes_vkey = folder / (pool_name + "_kes.vkey")
-        kes_skey = folder / (pool_name + "_kes.skey")
-        self.run_cli(
-            f"{self.cli} node key-gen-KES "
-            f"--verification-key-file {kes_vkey} "
-            f"--signing-key-file {kes_skey}"
-        )
-
+    # ------------------------------------------------------- pool keys
+    def generate_kes_keys(
+        self, pool_name: str = "pool", folder: PathLike | None = None
+    ) -> tuple[str, str]:
+        """Generate a KES key pair; return (vkey path, skey path)."""
+        folder = self._folder(folder)
+        kes_vkey = folder / f"{pool_name}_kes.vkey"
+        kes_skey = folder / f"{pool_name}_kes.skey"
+        self._run(
+            ["node", "key-gen-KES", "--verification-key-file", kes_vkey,
+             "--signing-key-file", kes_skey]
+        )  # fmt: skip
         return (str(kes_vkey), str(kes_skey))
 
-    def create_block_producing_keys(self, genesis_file, pool_name="pool", folder=None):
-        """Create keys for a block-producing node.
-        WARNING: You may want to use your local machine for this process
-        (assuming you have cardano-node and cardano-cli on it). Make sure you
-        are not online until you have put your cold keys in a secure storage
-        and deleted the files from you local machine.
+    def _issue_op_cert(
+        self,
+        genesis_file: PathLike,
+        kes_vkey: PathLike,
+        cold_skey: PathLike,
+        cold_counter: PathLike,
+        cert_file: PathLike,
+    ) -> None:
+        genesis = json.loads(Path(genesis_file).read_text())
+        kes_period = self.get_tip() // int(genesis["slotsPerKESPeriod"])
+        self._run(
+            ["node", "issue-op-cert", "--kes-verification-key-file", kes_vkey,
+             "--cold-signing-key-file", cold_skey,
+             "--operational-certificate-issue-counter-file", cold_counter,
+             "--kes-period", str(kes_period), "--out-file", cert_file]
+        )  # fmt: skip
 
-        The block-producing node or pool node needs:
-            Cold key pair,
-            VRF Key pair,
-            KES Key pair,
-            Operational Certificate
+    def create_block_producing_keys(
+        self, genesis_file: PathLike, pool_name: str = "pool", folder: PathLike | None = None
+    ) -> str:
+        """Create cold, VRF and KES keys plus an operational certificate; return the pool ID.
 
-        Parameters
-        ----------
-        genesis_file : str or Path
-            Path to the genesis file.
-        pool_name : str
-            Pool name for file/certificate naming.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
+        WARNING: create cold keys on an offline machine and move them to secure
+        storage. Requires a running node (for the current KES period).
         """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Generate Cold Keys and a Cold_counter
-        cold_vkey = folder / (pool_name + "_cold.vkey")
-        cold_skey = folder / (pool_name + "_cold.skey")
-        cold_counter = folder / (pool_name + "_cold.counter")
-        self.run_cli(
-            f"{self.cli} node key-gen "
-            f"--cold-verification-key-file {cold_vkey} "
-            f"--cold-signing-key-file {cold_skey} "
-            f"--operational-certificate-issue-counter-file {cold_counter}"
+        folder = self._folder(folder)
+        cold_vkey = folder / f"{pool_name}_cold.vkey"
+        cold_skey = folder / f"{pool_name}_cold.skey"
+        cold_counter = folder / f"{pool_name}_cold.counter"
+        self._run(
+            ["node", "key-gen", "--cold-verification-key-file", cold_vkey,
+             "--cold-signing-key-file", cold_skey,
+             "--operational-certificate-issue-counter-file", cold_counter]
+        )  # fmt: skip
+        self._run(
+            ["node", "key-gen-VRF", "--verification-key-file", folder / f"{pool_name}_vrf.vkey",
+             "--signing-key-file", folder / f"{pool_name}_vrf.skey"]
+        )  # fmt: skip
+        kes_vkey, _ = self.generate_kes_keys(pool_name, folder)
+        self._issue_op_cert(
+            genesis_file, kes_vkey, cold_skey, cold_counter, folder / f"{pool_name}.cert"
         )
-
-        # Generate VRF Key pair
-        vrf_vkey = folder / (pool_name + "_vrf.vkey")
-        vrf_skey = folder / (pool_name + "_vrf.skey")
-        self.run_cli(
-            f"{self.cli} node key-gen-VRF "
-            f"--verification-key-file {vrf_vkey} "
-            f"--signing-key-file {vrf_skey}"
-        )
-
-        # Generate the KES Key pair
-        kes_vkey, kes_skey = self.generate_kes_keys(pool_name, folder)
-
-        # Get the network genesis parameters
-        json_data = self._load_text_file(genesis_file)
-        genesis_parameters = json.loads(json_data)
-
-        # Generate the Operational Certificate/
-        cert_file = folder / (pool_name + ".cert")
-        slots_kes_period = genesis_parameters["slotsPerKESPeriod"]
-        tip = self.get_tip()
-        kes_period = tip // slots_kes_period  # Integer division
-        self.run_cli(
-            f"{self.cli} node issue-op-cert "
-            f"--kes-verification-key-file {kes_vkey} "
-            f"--cold-signing-key-file {cold_skey} "
-            f"--operational-certificate-issue-counter {cold_counter} "
-            f"--kes-period {kes_period} --out-file {cert_file}"
-        )
-
-        # Get the pool ID and return it.
-        result = self.run_cli(
-            f"{self.cli} latest stake-pool id --cold-verification-key-file {cold_vkey}"
-        )
-        pool_id = result.stdout
-        self._dump_text_file(folder / (pool_name + ".id"), pool_id)
-
-        return pool_id  # Return the pool id after first saving it to a file.
+        pool_id = self.get_stake_pool_id(cold_vkey)
+        (folder / f"{pool_name}.id").write_text(pool_id)
+        return pool_id
 
     def update_kes_keys(
         self,
-        genesis_file,
-        cold_skey,
-        cold_counter,
-        pool_name="pool",
-        folder=None,
-    ):
-        """Update KES keys for an existing stake pool.
+        genesis_file: PathLike,
+        cold_skey: PathLike,
+        cold_counter: PathLike,
+        pool_name: str = "pool",
+        folder: PathLike | None = None,
+    ) -> str:
+        """Rotate KES keys and issue a new operational certificate; return its path."""
+        folder = self._folder(folder)
+        kes_vkey, _ = self.generate_kes_keys(pool_name, folder)
+        cert_file = folder / f"{pool_name}.cert"
+        self._issue_op_cert(genesis_file, kes_vkey, cold_skey, cold_counter, cert_file)
+        return str(cert_file)
 
-        Parameters
-        ----------
-        genesis_file : str or Path
-            Path to the genesis file.
-        cold_skey : str or Path
-            Path to the pool's cold signing key.
-        cold_counter : str or Path
-            Path to the pool's cold counter file.
-        pool_name : str
-            Pool name for file/certificate naming.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
-        """
+    def create_metadata_file(
+        self, pool_metadata: dict[str, Any], folder: PathLike | None = None
+    ) -> str:
+        """Write the pool metadata JSON (``<ticker>_metadata.json``) and return its hash."""
+        folder = self._folder(folder)
+        metadata_file_path = folder / f"{pool_metadata['ticker']}_metadata.json"
+        metadata_file_path.write_text(json.dumps(pool_metadata).strip())
+        return self._run(
+            self._era("stake-pool", "metadata-hash", "--pool-metadata-file", metadata_file_path)
+        ).stdout.strip()
 
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Generate the new KES key pair
-        kes_vkey, kes_skey = self.generate_kes_keys(pool_name, folder)
-
-        # Generate the new pool operation certificate
-        # Get the network genesis parameters
-        json_data = self._load_text_file(genesis_file)
-        genesis_parameters = json.loads(json_data)
-
-        # Generate the Operational Certificate
-        cert_file = folder / (pool_name + ".cert")
-        slots_kes_period = genesis_parameters["slotsPerKESPeriod"]
-        tip = self.get_tip()
-        kes_period = tip // slots_kes_period  # Integer division
-        result = self.run_cli(
-            f"{self.cli} node issue-op-cert "
-            f"--kes-verification-key-file {kes_vkey} "
-            f"--cold-signing-key-file {cold_skey} "
-            f"--operational-certificate-issue-counter {cold_counter} "
-            f"--kes-period {kes_period} --out-file {cert_file}"
-        )
-
-        if result.stderr:
-            raise NodeCLIError(f"Unable to rotate KES keys: {result.stderr}")
-
-    def create_metadata_file(self, pool_metadata, folder=None) -> str:
-        """Create a JSON file with the pool metadata and return the file hash."""
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Create a JSON file with the pool metadata and return the file hash.
-        ticker = pool_metadata["ticker"]
-        metadata_file_path = folder / f"{ticker}_metadata.json"
-        self._dump_text_file(metadata_file_path, json.dumps(pool_metadata).strip())
-        result = self.run_cli(
-            f"{self.cli} latest stake-pool metadata-hash --pool-metadata-file {metadata_file_path}"
-        )
-        metadata_hash = result.stdout.strip()
-        return metadata_hash
+    # ------------------------------------------------------- certificates
+    @staticmethod
+    def _relay_args(pool_relays: Iterable[dict[str, Any]] | None) -> list[str]:
+        """Relay arguments. Each relay is a dict with "host-type" (ipv4, ipv6,
+        single, multi), "host" and, except for multi, "port"."""
+        args: list[str] = []
+        for relay in pool_relays or []:
+            host_type = str(relay["host-type"]).lower()
+            if "ipv4" in host_type:
+                args += ["--pool-relay-ipv4", str(relay["host"])]
+            elif "ipv6" in host_type:
+                args += ["--pool-relay-ipv6", str(relay["host"])]
+            elif "single" in host_type:
+                args += ["--single-host-pool-relay", str(relay["host"])]
+            elif "multi" in host_type:
+                args += ["--multi-host-pool-relay", str(relay["host"])]
+                continue  # no port for SRV relays
+            else:
+                raise ValueError(f"Invalid relay host-type: {relay['host-type']!r}")
+            args += ["--pool-relay-port", str(relay["port"])]
+        return args
 
     def generate_stake_pool_cert(
         self,
-        pool_name,
-        pool_pledge,
-        pool_cost,
-        pool_margin,
-        pool_cold_vkey,
-        pool_vrf_key,
-        pool_reward_vkey,
-        owner_stake_vkeys,
-        pool_relays=None,
-        pool_metadata_url=None,
-        pool_metadata_hash=None,
-        folder=None,
+        pool_name: str,
+        pool_pledge: int,
+        pool_cost: int,
+        pool_margin: float,
+        pool_cold_vkey: PathLike,
+        pool_vrf_key: PathLike,
+        pool_reward_vkey: PathLike,
+        owner_stake_vkeys: Sequence[PathLike],
+        pool_relays: Sequence[dict[str, Any]] | None = None,
+        pool_metadata_url: str | None = None,
+        pool_metadata_hash: str | None = None,
+        folder: PathLike | None = None,
     ) -> str:
-        """Generate a stake pool certificate.
+        """Generate a stake pool registration certificate; return its path.
 
-        This function generates a stake pool registration certificate. It can
-        be used without connection to a running node for offline applications.
-
-        Parameters
-        ----------
-        pool_name : str
-            Pool name for file/certificate naming.
-        pool_metadata : dict
-            Dictionary of stake pool metadata to be converted to json.
-        pool_pledge : int
-            Pool pledge amount in lovelace.
-        pool_cost : int
-            Pool cost (fixed fee per epoch) in lovelace.
-        pool_margin : float
-            Pool margin (variable fee) as a percentage.
-        pool_cold_vkey : str or Path
-            Path to the pool's cold verification key.
-        pool_vrf_key : str or Path
-            Path to the pool's verification key.
-        pool_reward_vkey : str or Path
-            Path to the staking verification key that will receive pool
-            rewards.
-        owner_stake_vkeys : list
-            List of owner stake verification keys (paths) responsible for the
-            pledge.
-        pool_relays: list, optional,
-            List of dictionaries each representing a pool relay. The
-            dictionaries have three required keys:
-                "port" specifying the relay's port number,
-                "host" specifying the host name (IP, DNS, etc.),
-                "host-type" specifying the type of data in the "host" key.
-        pool_metadata_url : str, optional
-            URL to the pool's metadata JSON file.
-        pool_metadata_hash : str, optional
-            Optionally specify the hash of the metadata JSON file. If this is
-            not specified and the pool_metadata_hash is, then the code will
-            download the file from the URL and compute the hash.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
-
-        Returns
-        -------
-        str
-            The path to the stake pool registration certificate file.
+        Works offline. ``pool_pledge`` and ``pool_cost`` are lovelace;
+        ``pool_margin`` is a percentage (1.5 means 1.5%). If
+        ``pool_metadata_url`` is given without ``pool_metadata_hash``, cardano-cli
+        downloads the metadata and computes the hash (requires network access).
         """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Get the hash of the JSON file if the URL is provided and the hash is
-        # not specified.
-        metadata_args = ""
+        folder = self._folder(folder)
+        metadata_args: list[str] = []
         if pool_metadata_url is not None:
             if pool_metadata_hash is None:
-                metadata_file = folder / "metadata_file_download.json"
-                self._download_file(pool_metadata_url, metadata_file)
-                result = self.run_cli(
-                    f"{self.cli} latest stake-pool metadata-hash "
-                    f"--pool-metadata-file {metadata_file}"
-                )
-                pool_metadata_hash = result.stdout.strip()
-
-            # Create the arg string for the pool cert.
-            metadata_args = (
-                f"--metadata-url {pool_metadata_url} --metadata-hash {pool_metadata_hash}"
-            )
-
-        # Create the relay arg string. Basically, we need a port and host arg
-        # but there can be different forms of the host argument. See the
-        # caradno-cli documentation. The simpliest way I could figure was to
-        # use a list of dictionaries where each dict represents a relay.
-        relay_args = ""
-        for relay in pool_relays:
-            if "ipv4" in relay["host-type"] or "ipv6" in relay["host-type"]:
-                host_arg = f"--pool-relay-ipv4 {relay['host']}"
-            elif "single" in relay["host-type"]:
-                host_arg = f"--single-host-pool-relay {relay['host']}"
-            elif "multi" in relay["host-type"]:
-                relay_args += f"--multi-host-pool-relay {relay['host']}"
-                continue  # No port info for this case
-            else:
-                continue  # Skip if invalid host type
-            port_arg = f"--pool-relay-port {relay['port']}"
-            relay_args += f"{host_arg} {port_arg} "
-
-        # Create the argument string for the list of owner verification keys.
-        owner_vkey_args = ""
+                pool_metadata_hash = self._run(
+                    self._era("stake-pool", "metadata-hash", "--pool-metadata-url",
+                              pool_metadata_url)
+                ).stdout.strip()  # fmt: skip
+            metadata_args = [
+                "--metadata-url", pool_metadata_url, "--metadata-hash", pool_metadata_hash,
+            ]  # fmt: skip
+        owner_args: list[str] = []
         for key_path in owner_stake_vkeys:
-            arg = f"--pool-owner-stake-verification-key-file {key_path} "
-            owner_vkey_args += arg
+            owner_args += ["--pool-owner-stake-verification-key-file", str(key_path)]
+        margin = Decimal(str(pool_margin)) / 100
+        pool_cert_path = folder / f"{pool_name}_registration_{self._tx_name('tx')}.cert"
+        self._run(
+            self._era(
+                "stake-pool", "registration-certificate",
+                "--cold-verification-key-file", pool_cold_vkey,
+                "--vrf-verification-key-file", pool_vrf_key,
+                "--pool-pledge", str(int(pool_pledge)),
+                "--pool-cost", str(int(pool_cost)),
+                "--pool-margin", str(margin),
+                "--pool-reward-account-verification-key-file", pool_reward_vkey,
+                *owner_args, *self._relay_args(pool_relays), *metadata_args,
+                *self.network, "--out-file", pool_cert_path,
+            )
+        )  # fmt: skip
+        return str(pool_cert_path)
 
-        # Generate Stake pool registration certificate
-        ts = datetime.now().strftime("tx_%Y-%m-%d_%Hh%Mm%Ss")
-        pool_cert_path = folder / (pool_name + "_registration_" + ts + ".cert")
-        result = self.run_cli(
-            f"{self.cli} latest stake-pool registration-certificate "
-            f"--cold-verification-key-file {pool_cold_vkey} "
-            f"--vrf-verification-key-file {pool_vrf_key} "
-            f"--pool-pledge {pool_pledge} "
-            f"--pool-cost {pool_cost} "
-            f"--pool-margin {pool_margin / 100} "
-            f"--pool-reward-account-verification-key-file {pool_reward_vkey} "
-            f"{owner_vkey_args} {relay_args} {metadata_args} "
-            f"{self.network} --out-file {pool_cert_path}"
-        )
-        if result.stderr:
-            raise NodeCLIError(f"Unable to create certificate: {result.stderr}")
-
-        # Return the path to the generated pool cert
-        return pool_cert_path
-
-    def generate_delegation_cert(self, owner_stake_vkeys, pool_cold_vkey, folder=None):
-        """Generate a delegation certificate for pledging.
-
-        Parameters
-        ----------
-        owner_stake_vkeys : list
-            List of owner stake verification keys (paths) responsible for the
-            pledge.
-        pool_cold_vkey : str or Path
-            Path to the pool's cold verification key.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
-        """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Generate delegation certificate (pledge from each owner)
-        ts = datetime.now().strftime("tx_%Y-%m-%d_%Hh%Mm%Ss")
+    def generate_delegation_cert(
+        self,
+        owner_stake_vkeys: Sequence[PathLike],
+        pool_cold_vkey: PathLike,
+        folder: PathLike | None = None,
+    ) -> list[str]:
+        """Generate a stake delegation certificate per owner key; return their paths."""
+        folder = self._folder(folder)
+        ts = self._tx_name("tx")
         certs = []
         for key_path in owner_stake_vkeys:
-            key_path = Path(key_path)
-            cert_path = key_path.parent / (key_path.stem + "_delegation_" + ts + ".cert")
-            self.run_cli(
-                f"{self.cli} latest stake-address stake-delegation-certificate "
-                f"--stake-verification-key-file {key_path} "
-                f"--cold-verification-key-file {pool_cold_vkey} "
-                f"--out-file {cert_path}"
-            )
-            certs.append(cert_path)
-
-        # Return a list of certificate files
+            cert_path = folder / f"{Path(key_path).stem}_delegation_{ts}.cert"
+            self._run(
+                self._era("stake-address", "stake-delegation-certificate",
+                          "--stake-verification-key-file", key_path,
+                          "--cold-verification-key-file", pool_cold_vkey,
+                          "--out-file", cert_path)
+            )  # fmt: skip
+            certs.append(str(cert_path))
         return certs
 
     def generate_stake_pool_deregistration_cert(
-        self, remaining_epochs, genesis_file, cold_vkey, folder=None
+        self,
+        remaining_epochs: int,
+        genesis_file: PathLike | None,
+        cold_vkey: PathLike,
+        folder: PathLike | None = None,
     ) -> str:
-        """Generate a stake pool deregistration certificate.
+        """Generate a pool retirement certificate for ``current epoch + remaining_epochs``.
 
-        This function generates a stake pool deregistration certificate. It can
-        be used without connection to a running node for offline applications.
-
-        Parameters
-        ----------
-        remaining_epochs : int
-            Epochs remaining before pool should be deregistered.
-        genesis_file : str or Path
-            Path to the genesis file.
-        cold_vkey : str or Path
-            Path to the pool's cold verification key.
-        cold_skey : str or Path
-            Path to the pool's cold signing key.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
-
-        Returns
-        -------
-        str
-            The path to the stake pool registration certificate file.
+        The allowed range (1..``poolRetireMaxEpoch``) comes from the current
+        protocol parameters; ``genesis_file`` is no longer used. Requires a node.
         """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Get the network genesis parameters
-        with open(genesis_file) as genfile:
-            genesis_parameters = json.load(genfile)
-        epoch_length = genesis_parameters.get("epochLength")
-        e_max = genesis_parameters["protocolParams"].get("eMax")
-
-        # Make sure the remaining epochs is a valid number.
+        folder = self._folder(folder)
+        e_max = int(self.get_protocol_parameters()["poolRetireMaxEpoch"])
         if remaining_epochs < 1 or remaining_epochs > e_max:
-            raise NodeCLIError(
-                f"Invalid number of remaining epochs: {remaining_epochs}"
-                f" (min = 1 and max = {e_max})."
+            raise ValueError(
+                f"Invalid number of remaining epochs: {remaining_epochs} "
+                f"(min = 1 and max = {e_max})."
             )
-
-        # Get the pool id
         pool_id = self.get_stake_pool_id(cold_vkey)
-
-        # Create deregistration certificate
         ts = datetime.now().strftime("%Y-%m-%d_%Hh%Mm%Ss")
-        pool_cert_path = folder / (pool_id + "_deregistration_" + ts + ".cert")
-        result = self.run_cli(
-            f"{self.cli} latest stake-pool deregistration-certificate "
-            f"--cold-verification-key-file {cold_vkey} "
-            f"--epoch {self.get_epoch() + remaining_epochs} "
-            f"--out-file {pool_cert_path}"
-        )
-        if result.stderr:
-            raise NodeCLIError(f"Unable to create certificate: {result.stderr}")
+        pool_cert_path = folder / f"{pool_id}_deregistration_{ts}.cert"
+        self._run(
+            self._era("stake-pool", "deregistration-certificate",
+                      "--cold-verification-key-file", cold_vkey,
+                      "--epoch", str(self.get_epoch() + remaining_epochs),
+                      "--out-file", pool_cert_path)
+        )  # fmt: skip
+        return str(pool_cert_path)
 
-        # Return the path to the generated pool cert
-        return pool_cert_path
-
+    # ------------------------------------------------------- transactions
     def build_raw_transaction(
         self,
-        payment_addr,
-        witness_count=1,
-        receive_addrs=None,
-        payments=None,
-        certs=None,
-        deposits=0,
-        folder=None,
-        cleanup=True,
+        payment_addr: str,
+        witness_count: int = 1,
+        receive_addrs: Sequence[str] | None = None,
+        payments: Sequence[int] | None = None,
+        certs: Sequence[PathLike] | None = None,
+        deposits: int = 0,
+        folder: PathLike | None = None,
+        cleanup: bool = True,
     ) -> str:
-        """Build a raw (unsigned) transaction.
+        """Build a raw (unsigned) transaction paid from ``payment_addr``.
 
+        ``payments`` are lovelace amounts matching ``receive_addrs``. Only
+        ADA-only UTxOs are spent. Returns the raw transaction file path.
         Requires a running and synced node.
-
-        Parameters
-        ----------
-        payment_addr : str
-            Address to pay the fees, deposites, and payments.
-        receive_addrs : list, optional
-            Address to receive payment.
-        payments: list, optional
-            Payments (lovelaces) corresponding to the list of receive addresses.
-        certs: list, optional
-            List of certificate files to include in the transaction.
-        deposits: int, optional
-            Deposits
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
-
-        Returns
-        -------
-        str
-            Resturns the path to the raw transaction file.
         """
+        folder = self._folder(folder)
+        receive_addrs = list(receive_addrs or [])
+        payments = [int(p) for p in (payments or [])]
+        if len(receive_addrs) != len(payments):
+            raise ValueError("receive_addrs and payments must have the same length.")
+        cert_args: list[str] = []
+        for cert_path in certs or []:
+            cert_args += ["--certificate-file", str(cert_path)]
+        total_payments = sum(payments)
+        pymt_args_zero: list[str] = []
+        pymt_args: list[str] = []
+        for addr, amt in zip(receive_addrs, payments, strict=True):
+            pymt_args_zero += _tx_out(addr, 0)
+            pymt_args += _tx_out(addr, amt)
 
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Get a list of certificate arguments
-        cert_args = ""
-        if certs:
-            for cert_path in certs:
-                cert_args += f"--certificate-file {cert_path} "
-
-        # Sume the total payments
-        total_payments = 0
-        if payments:
-            total_payments = sum(payments)
-
-        # Get a list of payment args
-        pymt_args_zero = ""
-        pymt_args = ""
-        if receive_addrs:
-            for addr, amt in zip(receive_addrs, payments):
-                pymt_args_zero += f"--tx-out {addr}+0 "
-                pymt_args += f"--tx-out {addr}+{amt:.0f} "
-
-        # Get a list of UTXOs and sort them in decending order by value.
-        utxos = self.get_utxos(payment_addr, filter="Lovelace")
-        utxos.sort(key=lambda k: k["Lovelace"], reverse=True)
-
-        # Determine the TTL
-        tip = self.get_tip()
-        ttl = tip + self.ttl_buffer
-
-        # Ensure the parameters file exists
+        utxos = sorted(
+            self.get_utxos(payment_addr, filter="Lovelace"),
+            key=lambda u: u["Lovelace"],
+            reverse=True,
+        )
+        if not utxos:
+            raise NodeCLIError(
+                f"Transaction failed due to insufficient funds. Account {payment_addr} is empty."
+            )
+        ttl = self._ttl()
         min_utxo = self.get_min_utxo()
 
-        # Iterate through the UTXOs until we have enough funds to cover the
-        # transaction. Also, create the tx_in string for the transaction.
-        tx_name = datetime.now().strftime("tx_%Y-%m-%d_%Hh%Mm%Ss")
-        tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-        lovelaces_out = sys.maxsize  # must be larger than zero
-        utxo_total = 0
-        min_fee = 1  # make this start greater than utxo_total
-        tx_in_str = ""
-        for idx, utxo in enumerate(utxos):
-            utxo_count = idx + 1
-            utxo_total += int(utxo["Lovelace"])
-            tx_in_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
-
-            # Build a transaction draft
-            result = self.run_cli(
-                f"{self.cli} latest transaction build-raw {tx_in_str}"
-                f"--tx-out {payment_addr}+{utxo_total} {pymt_args_zero} --ttl {ttl} --fee 999999 "
-                f"--out-file {tx_draft_file} {cert_args}"
-            )
-
-            if result.stderr:
-                raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-            # Calculate the minimum fee
-            min_fee = self.calc_min_fee(
-                tx_draft_file,
-                utxo_count,
-                tx_out_count=1,
-                witness_count=witness_count,
-            )
-
-            # If we have enough Lovelaces to cover the transaction can stop
-            # iterating through the UTXOs.
-            lovelaces_out = min_fee + deposits + total_payments
-            utxo_amt = utxo_total - lovelaces_out
-            if utxo_total > lovelaces_out and (utxo_amt > min_utxo or utxo_amt == 0):
-                break
-
-        # Handle the error case where there is not enough inputs for the output
-        cost_ada = lovelaces_out / 1_000_000
-        utxo_total_ada = utxo_total / 1_000_000
-        if utxo_total < lovelaces_out:
-            # This is the case where the sending wallet has no UTXOs to spend.
-            # The above for loop didn't run at all which is why the
-            # lovelaces_out value is still sys.maxsize.
-            if lovelaces_out == sys.maxsize:
+        tx_name = self._tx_name("tx")
+        tx_draft_file = folder / f"{tx_name}.draft"
+        tx_raw_file = folder / f"{tx_name}.raw"
+        try:
+            selected: list[dict[str, Any]] = []
+            utxo_total = lovelace_out = change = min_fee = 0
+            for utxo in utxos:
+                selected.append(utxo)
+                utxo_total += utxo["Lovelace"]
+                self._build_raw(
+                    [*_tx_ins(selected), *_tx_out(payment_addr, utxo_total), *pymt_args_zero,
+                     *cert_args],
+                    ttl, 999_999, tx_draft_file,
+                )  # fmt: skip
+                min_fee = self.calc_min_fee(tx_draft_file, witness_count=witness_count)
+                lovelace_out = min_fee + deposits + total_payments
+                change = utxo_total - lovelace_out
+                if change == 0 or change >= min_utxo:
+                    break
+            if change < 0:
+                raise self._insufficient(payment_addr, lovelace_out, utxo_total)
+            if 0 < change < min_utxo:
                 raise NodeCLIError(
-                    f"Transaction failed due to insufficient funds. Account "
-                    f"{payment_addr} is empty."
+                    f"Transaction failed due to insufficient funds. Account {payment_addr} "
+                    f"cannot pay transaction costs of {lovelace_out / 1_000_000} ADA because "
+                    f"it only contains {utxo_total / 1_000_000} ADA, leaving change of "
+                    f"{change / 1_000_000} ADA which is less than the minimum UTxO of "
+                    f"{min_utxo / 1_000_000} ADA."
                 )
-            raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. Account "
-                f"{payment_addr} cannot pay transaction costs of {cost_ada} "
-                f"ADA because it only contains {utxo_total_ada} ADA."
-            )
-
-        # Setup the new UTXO
-        utxo_str = ""
-        if utxo_amt == 0:
-            # The transaction is emptying the account. No UTXO.
-            pass
-        elif utxo_amt < min_utxo:
-            # Verify that the UTXO is larger than the minimum.
-            raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. Account "
-                f"{payment_addr} cannot pay transaction costs of {cost_ada} "
-                f"ADA because it only contains {utxo_total_ada} ADA "
-                f"resulting in an UTxO of {utxo_total_ada - cost_ada} ADA "
-                f"which is less than the minimum of {min_utxo / 1_000_000}."
-            )
-        else:
-            utxo_str = f"--tx-out {payment_addr}+{utxo_amt}"
-
-        # Build the transaction to the blockchain.
-        tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        result = self.run_cli(
-            f"{self.cli} latest transaction build-raw {tx_in_str} "
-            f"{utxo_str} {pymt_args} --ttl {ttl} --fee {min_fee} "
-            f"--out-file {tx_raw_file} {cert_args}"
-        )
-
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-        # Delete the intermediate transaction files if specified.
-        if cleanup:
-            self._cleanup_file(tx_draft_file)
-
-        # Return the path to the raw transaction file.
+            change_args = _tx_out(payment_addr, change) if change > 0 else []
+            self._build_raw(
+                [*_tx_ins(selected), *change_args, *pymt_args, *cert_args],
+                ttl, min_fee, tx_raw_file,
+            )  # fmt: skip
+        finally:
+            if cleanup:
+                self._cleanup_file(tx_draft_file)
         return str(tx_raw_file)
 
     def build_multisignature_scripts(
         self,
-        script_name,
-        key_hashes,
-        sig_type,
-        required=None,
-        start_slot=None,
-        end_slot=None,
-        folder=None,
+        script_name: str,
+        key_hashes: Sequence[str],
+        sig_type: str,
+        required: int | None = None,
+        start_slot: int | None = None,
+        end_slot: int | None = None,
+        folder: PathLike | None = None,
     ) -> str:
-        """Helper function for building multi-signature scripts.
+        """Write a native multi-signature script and return its path.
 
-        This script is not required as the multi-signature scripts may be created by hand.
-
-        Parameters
-        ----------
-        name : str
-            Name of the script
-        key_hashes : list
-            List of key hashes (use get_key_hash)
-        sig_type : str
-            Signature type (all, any, atLeast)
-        required : int, optional
-            Number of required signatures (used with type="atLeast")
-        start_slot : int, optional
-            Lower bound on slots where minting is allowed
-        end_slot : int, optional
-            Upper bound on slots where minting is allowed
-
-        Returns
-        -------
-        str
-            Path to the multi-signature script file.
+        ``sig_type`` is "all" (default), "any" or "atLeast" (with ``required``).
+        ``start_slot``/``end_slot`` add "after"/"before" time locks.
         """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Build the list of signature hashes
-        script = {"scripts": [{"keyHash": h, "type": "sig"} for h in key_hashes]}
-
-        # Determine the type. Default to all
+        folder = self._folder(folder)
+        script: dict[str, Any] = {"scripts": [{"keyHash": h, "type": "sig"} for h in key_hashes]}
         sig_type = sig_type.lower()
         if sig_type == "any":
             script["type"] = "any"
         elif sig_type == "atleast" and required is not None:
             script["type"] = "atLeast"
             script["required"] = int(required)
-            if script["required"] < 1 or script["required"] >= len(key_hashes):
-                raise NodeCLIError("Invalid number of required signatures.")
+            if script["required"] < 1 or script["required"] > len(key_hashes):
+                raise ValueError("Invalid number of required signatures.")
         else:
             script["type"] = "all"
-
-        # Add bounds
         if start_slot is not None:
             script["scripts"].append({"slot": start_slot, "type": "after"})
         if end_slot is not None:
             script["scripts"].append({"slot": end_slot, "type": "before"})
+        file_path = folder / f"{script_name}.json"
+        file_path.write_text(json.dumps(script, indent=4))
+        return str(file_path)
 
-        # Write the script file
-        file_path = Path(folder) / (script_name + ".json")
-        with open(file_path, "w") as outfile:
-            json.dump(script, outfile, indent=4)
+    def witness_transaction(self, tx_file: PathLike, witnesses: Sequence[PathLike]) -> str:
+        """Assemble a transaction body and witness files; return the signed tx path.
 
-        return file_path
-
-    def witness_transaction(self, tx_file, witnesses) -> str:
-        """Sign a transaction file with witness file(s).
-
-        Parameters
-        ----------
-        tx_file : str or Path
-            Path to the transaction file to be signed.
-        witnesses : list
-            List of paths (str or Path) to the witness files.
-
-        Returns
-        -------
-        str
-            Path to the signed transaction file.
+        The signed file is written next to ``tx_file``.
         """
-
-        # Generate a list of witness args.
-        witness_args = ""
+        witness_args: list[str] = []
         for witness in witnesses:
-            witness_args += f"--witness-file {witness} "
+            witness_args += ["--witness-file", str(witness)]
+        tx_signed_file = Path(tx_file).with_suffix(".signed")
+        self._run(
+            self._era("transaction", "assemble", "--tx-body-file", tx_file, *witness_args,
+                      "--out-file", tx_signed_file)
+        )  # fmt: skip
+        return str(tx_signed_file)
 
-        # Sign the transaction with the signing key
-        tx_name = Path(tx_file).stem
-        tx_signed_file = tx_name + ".signed"
-        self.run_cli(
-            f"{self.cli} latest transaction sign-witness "
-            f"--tx-body-file {tx_file} {witness_args}"
-            f"--out-file {tx_signed_file}"
-        )
+    def sign_transaction(self, tx_file: PathLike, skeys: Sequence[PathLike]) -> str:
+        """Sign a transaction body with signing key files; return the signed tx path.
 
-        # Return the path to the signed file for downstream use.
-        return tx_signed_file
-
-    def sign_transaction(self, tx_file, skeys) -> str:
-        """Sign a transaction file with a signing key.
-
-        Parameters
-        ----------
-        tx_file : str or Path
-            Path to the transaction file to be signed.
-        skeys : list
-            List of paths (str or Path) to the signing key files.
-
-        Returns
-        -------
-        str
-            Path to the signed transaction file.
+        The signed file is written next to ``tx_file``.
         """
-
-        # Generate a list of signing key args.
-        signing_key_args = ""
+        key_args: list[str] = []
         for key_path in skeys:
-            signing_key_args += f"--signing-key-file {key_path} "
+            key_args += ["--signing-key-file", str(key_path)]
+        tx_signed_file = Path(tx_file).with_suffix(".signed")
+        self._run(
+            self._era("transaction", "sign", "--tx-body-file", tx_file, *key_args,
+                      *self.network, "--out-file", tx_signed_file)
+        )  # fmt: skip
+        return str(tx_signed_file)
 
-        # Sign the transaction with the signing key
-        tx_name = Path(tx_file).stem
-        tx_signed_file = tx_name + ".signed"
-        result = self.run_cli(
-            f"{self.cli} latest transaction sign "
-            f"--tx-body-file {tx_file} {signing_key_args} "
-            f"{self.network} --out-file {tx_signed_file}"
+    def get_txid(self, tx_file: PathLike) -> str:
+        """Return the ID of a signed transaction file."""
+        data = self._run_json(
+            self._era("transaction", "txid", "--tx-file", tx_file, "--output-json")
         )
+        return str(data["txhash"])
 
-        if result.stderr:
-            raise NodeCLIError(f"Unable to sign transaction: {result.stderr}")
-
-        # Return the path to the signed file for downstream use.
-        return tx_signed_file
-
-    def submit_transaction(self, signed_tx_file, cleanup=False) -> str:
-        """Submit a transaction to the blockchain. This function is separate to
-        enable the submissions of transactions signed by offline keys.
-
-        Parameters
-        ----------
-        signed_tx_file : str or Path
-            Path to the signed transaction file ready for submission.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to false).
-
-        Returns
-        -------
-        str
-            The transaction ID.
-        """
-
-        # Submit the transaction
-        result = self.run_cli(
-            f"{self.cli} latest transaction submit --tx-file {signed_tx_file} {self.network}"
-        )
-
-        if "txhash" not in result.stdout:
-            raise NodeCLIError(f"Unable to submit transaction: {result.stderr}")
-
-        # Get the transaction ID
-        txid = json.loads(result.stdout)["txhash"]
-
-        # Delete the transaction files if specified.
+    def submit_transaction(self, signed_tx_file: PathLike, cleanup: bool = False) -> str:
+        """Submit a signed transaction; return its transaction ID."""
+        txid = self.get_txid(signed_tx_file)
+        self._run(self._era("transaction", "submit", "--tx-file", signed_tx_file, *self.network))
         if cleanup:
             self._cleanup_file(signed_tx_file)
-
         return txid
+
+    def _pool_registration_tx(
+        self,
+        deposit: int,
+        payment_addr: str,
+        pool_cold_skey: PathLike,
+        owner_stake_skeys: Sequence[PathLike],
+        payment_skey: PathLike,
+        offline: bool,
+        cleanup: bool,
+        **cert_kwargs: Any,
+    ) -> str:
+        pool_cert_path = self.generate_stake_pool_cert(**cert_kwargs)
+        raw_tx = self.build_raw_transaction(
+            payment_addr,
+            witness_count=len(owner_stake_skeys) + 2,
+            certs=[pool_cert_path],
+            deposits=deposit,
+            cleanup=cleanup,
+        )
+        try:
+            tx_signed_file = self.sign_transaction(
+                raw_tx, [*owner_stake_skeys, pool_cold_skey, payment_skey]
+            )
+        finally:
+            if cleanup:
+                self._cleanup_file(raw_tx)
+        return self._submit_or_keep(tx_signed_file, offline, cleanup)
 
     def register_stake_pool(
         self,
-        pool_name,
-        pool_pledge,
-        pool_cost,
-        pool_margin,
-        pool_cold_vkey,
-        pool_cold_skey,
-        pool_vrf_key,
-        pool_reward_vkey,
-        owner_stake_vkeys,
-        owner_stake_skeys,
-        payment_addr,
-        payment_skey,
-        genesis_file,
-        pool_relays=None,
-        pool_metadata_url=None,
-        pool_metadata_hash=None,
-        folder=None,
-        offline=False,
-        cleanup=True,
-    ):
-        """Register a stake pool on the blockchain.
+        pool_name: str,
+        pool_pledge: int,
+        pool_cost: int,
+        pool_margin: float,
+        pool_cold_vkey: PathLike,
+        pool_cold_skey: PathLike,
+        pool_vrf_key: PathLike,
+        pool_reward_vkey: PathLike,
+        owner_stake_vkeys: Sequence[PathLike],
+        owner_stake_skeys: Sequence[PathLike],
+        payment_addr: str,
+        payment_skey: PathLike,
+        genesis_file: PathLike | None = None,
+        pool_relays: Sequence[dict[str, Any]] | None = None,
+        pool_metadata_url: str | None = None,
+        pool_metadata_hash: str | None = None,
+        folder: PathLike | None = None,
+        offline: bool = False,
+        cleanup: bool = True,
+    ) -> str:
+        """Register a new stake pool (pays the ``stakePoolDeposit``).
 
-        Parameters
-        ----------
-        pool_name : str
-            Pool name for file/certificate naming.
-        pool_metadata : dict
-            Dictionary of stake pool metadata to be converted to json.
-        pool_pledge : int
-            Pool pledge amount in lovelace.
-        pool_cost : int
-            Pool cost (fixed fee per epoch) in lovelace.
-        pool_margin : float
-            Pool margin (variable fee) as a percentage.
-        pool_cold_vkey : str or Path
-            Path to the pool's cold verification key.
-        pool_cold_skey : str or Path
-            Path to the pool's cold signing key.
-        pool_vrf_key : str or Path
-            Path to the pool's verification key.
-        pool_reward_vkey : str or Path
-            Path to the staking verification key that will receive pool
-            rewards.
-        owner_stake_vkeys : list
-            List of owner stake verification keys (paths) responsible for the
-            pledge.
-        owner_stake_skeys : list
-            List of owner stake signing keys (paths) responsible for the
-            pledge.
-        payment_addr : str
-            Address responsible for paying the pool registration and
-            transaction fees.
-        payment_skey : str or Path
-            Signing key for the address responsible for paying the pool
-            registration and transaction fees.
-        genesis_file : str or Path
-            Path to the genesis file.
-        pool_relays: list, optional,
-            List of dictionaries each representing a pool relay. The
-            dictionaries have three required keys:
-                "port" specifying the relay's port number,
-                "host" specifying the host name (IP, DNS, etc.),
-                "host-type" specifying the type of data in the "host" key.
-        pool_metadata_url : str, optional
-            URL to the pool's metadata JSON file.
-        pool_metadata_hash : str, optional
-            Optionally specify the hash of the metadata JSON file. If this is
-            not specified and the pool_metadata_hash is, then the code will
-            download the file from the URL and compute the hash.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
-        offline: bool, optional
-            Flag to indicate if the transactions is being generated offline.
-            If true (defaults to false), the transaction file is signed but
-            not sent.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
+        The deposit comes from the current protocol parameters; ``genesis_file``
+        is no longer used. Owner stake addresses must be registered and
+        delegated separately. Returns the transaction ID if submitted, otherwise
+        the signed tx file path.
         """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Generate delegation certificates (pledge from each owner)
-        certs = self.generate_delegation_cert(
-            owner_stake_vkeys + [pool_reward_vkey],
-            pool_cold_vkey,
-            folder=folder,
-        )
-
-        # Generate the pool registration certificate
-        pool_cert_path = self.generate_stake_pool_cert(
-            pool_name,
-            pool_pledge,
-            pool_cost,
-            pool_margin,
-            pool_cold_vkey,
-            pool_vrf_key,
-            pool_reward_vkey,
-            owner_stake_vkeys,
-            pool_relays=pool_relays,
-            pool_metadata_url=pool_metadata_url,
-            pool_metadata_hash=pool_metadata_hash,
-            folder=folder,
-        )
-        certs.append(pool_cert_path)
-
-        # Get the pool deposit from the network genesis parameters.
-        json_data = self._load_text_file(genesis_file)
-        pool_deposit = json.loads(json_data)["protocolParams"]["poolDeposit"]
-
-        # Create the registration transaction
-        raw_tx = self.build_raw_transaction(
-            payment_addr,
-            witness_count=len(owner_stake_skeys) + 2,
-            certs=[
-                self.generate_stake_pool_cert(
-                    pool_name,
-                    pool_pledge,
-                    pool_cost,
-                    pool_margin,
-                    pool_cold_vkey,
-                    pool_vrf_key,
-                    pool_reward_vkey,
-                    owner_stake_vkeys,
-                    pool_relays,
-                    pool_metadata_url,
-                    pool_metadata_hash,
-                    folder,
-                )
-            ],
-            deposits=pool_deposit,
-            cleanup=cleanup,
-        )
-
-        # Sign the transaction
-        tx_signed_file = self.sign_transaction(
-            raw_tx,
-            owner_stake_skeys + [pool_cold_skey, payment_skey],
-        )
-
-        # Submit the transaction
-        if not offline:
-            self.submit_transaction(tx_signed_file, cleanup)
-        else:
-            self.logger.info(f"Signed transaction file saved to: {tx_signed_file}")
+        deposit = int(self.get_protocol_parameters()["stakePoolDeposit"])
+        return self._pool_registration_tx(
+            deposit, payment_addr, pool_cold_skey, owner_stake_skeys, payment_skey,
+            offline, cleanup,
+            pool_name=pool_name, pool_pledge=pool_pledge, pool_cost=pool_cost,
+            pool_margin=pool_margin, pool_cold_vkey=pool_cold_vkey, pool_vrf_key=pool_vrf_key,
+            pool_reward_vkey=pool_reward_vkey, owner_stake_vkeys=owner_stake_vkeys,
+            pool_relays=pool_relays, pool_metadata_url=pool_metadata_url,
+            pool_metadata_hash=pool_metadata_hash, folder=folder,
+        )  # fmt: skip
 
     def update_stake_pool_registration(
         self,
-        pool_name,
-        pool_pledge,
-        pool_cost,
-        pool_margin,
-        pool_cold_vkey,
-        pool_cold_skey,
-        pool_vrf_key,
-        pool_reward_vkey,
-        owner_stake_vkeys,
-        owner_stake_skeys,
-        payment_addr,
-        payment_skey,
-        pool_relays=None,
-        pool_metadata_url=None,
-        pool_metadata_hash=None,
-        folder=None,
-        offline=False,
-        cleanup=True,
-    ):
-        """Update an existing stake pool registration on the blockchain.
+        pool_name: str,
+        pool_pledge: int,
+        pool_cost: int,
+        pool_margin: float,
+        pool_cold_vkey: PathLike,
+        pool_cold_skey: PathLike,
+        pool_vrf_key: PathLike,
+        pool_reward_vkey: PathLike,
+        owner_stake_vkeys: Sequence[PathLike],
+        owner_stake_skeys: Sequence[PathLike],
+        payment_addr: str,
+        payment_skey: PathLike,
+        pool_relays: Sequence[dict[str, Any]] | None = None,
+        pool_metadata_url: str | None = None,
+        pool_metadata_hash: str | None = None,
+        folder: PathLike | None = None,
+        offline: bool = False,
+        cleanup: bool = True,
+    ) -> str:
+        """Update an existing pool registration (no deposit).
 
-        Parameters
-        ----------
-        pool_name : str
-            Pool name for file/certificate naming.
-        pool_metadata : dict
-            Dictionary of stake pool metadata to be converted to json.
-        pool_pledge : int
-            Pool pledge amount in lovelace.
-        pool_cost : int
-            Pool cost (fixed fee per epoch) in lovelace.
-        pool_margin : float
-            Pool margin (variable fee) as a percentage.
-        pool_cold_vkey : str or Path
-            Path to the pool's cold verification key.
-        pool_cold_skey : str or Path
-            Path to the pool's cold signing key.
-        pool_vrf_key : str or Path
-            Path to the pool's verification key.
-        pool_reward_vkey : str or Path
-            Path to the staking verification key that will receive pool
-            rewards.
-        owner_stake_vkeys : list
-            List of owner stake verification keys (paths) responsible for the
-            pledge.
-        owner_stake_skeys : list
-            List of owner stake signing keys (paths) responsible for the
-            pledge.
-        payment_addr : str
-            Address responsible for paying the pool registration and
-            transaction fees.
-        payment_skey : str or Path
-            Signing key for the address responsible for paying the pool
-            registration and transaction fees.
-        pool_relays: list, optional,
-            List of dictionaries each representing a pool relay. The
-            dictionaries have three required keys:
-                "port" specifying the relay's port number,
-                "host" specifying the host name (IP, DNS, etc.),
-                "host-type" specifying the type of data in the "host" key.
-        pool_metadata_url : str, optional
-            URL to the pool's metadata JSON file.
-        pool_metadata_hash : str, optional
-            Optionally specify the hash of the metadata JSON file. If this is
-            not specified and the pool_metadata_hash is, then the code will
-            download the file from the URL and compute the hash.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
-        offline: bool, optional
-            Flag to indicate if the transactions is being generated offline.
-            If true (defaults to false), the transaction file is signed but
-            not sent.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
+        Returns the transaction ID if submitted, otherwise the signed tx file path.
         """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Generate delegation certificates (pledge from each owner)
-        certs = self.generate_delegation_cert(
-            owner_stake_vkeys + [pool_reward_vkey],
-            pool_cold_vkey,
-            folder=folder,
-        )
-
-        # Generate the pool registration certificate
-        pool_cert_path = self.generate_stake_pool_cert(
-            pool_name,
-            pool_pledge,
-            pool_cost,
-            pool_margin,
-            pool_cold_vkey,
-            pool_vrf_key,
-            pool_reward_vkey,
-            owner_stake_vkeys,
-            pool_relays=pool_relays,
-            pool_metadata_url=pool_metadata_url,
-            pool_metadata_hash=pool_metadata_hash,
-            folder=folder,
-        )
-        certs.append(pool_cert_path)
-
-        # Get the pool deposit from the network genesis parameters.
-        pool_deposit = 0  # re-registration does not require any additional deposit
-
-        # Create the registration transaction
-        raw_tx = self.build_raw_transaction(
-            payment_addr,
-            witness_count=len(owner_stake_skeys) + 2,
-            certs=[
-                self.generate_stake_pool_cert(
-                    pool_name,
-                    pool_pledge,
-                    pool_cost,
-                    pool_margin,
-                    pool_cold_vkey,
-                    pool_vrf_key,
-                    pool_reward_vkey,
-                    owner_stake_vkeys,
-                    pool_relays,
-                    pool_metadata_url,
-                    pool_metadata_hash,
-                    folder,
-                )
-            ],
-            deposits=pool_deposit,
-            cleanup=cleanup,
-        )
-
-        # Sign the transaction
-        tx_signed_file = self.sign_transaction(
-            raw_tx,
-            owner_stake_skeys + [pool_cold_skey, payment_skey],
-        )
-
-        # Submit the transaction
-        if not offline:
-            self.submit_transaction(tx_signed_file, cleanup)
-        else:
-            self.logger.info(f"Signed transaction file saved to: {tx_signed_file}")
+        return self._pool_registration_tx(
+            0, payment_addr, pool_cold_skey, owner_stake_skeys, payment_skey,
+            offline, cleanup,
+            pool_name=pool_name, pool_pledge=pool_pledge, pool_cost=pool_cost,
+            pool_margin=pool_margin, pool_cold_vkey=pool_cold_vkey, pool_vrf_key=pool_vrf_key,
+            pool_reward_vkey=pool_reward_vkey, owner_stake_vkeys=owner_stake_vkeys,
+            pool_relays=pool_relays, pool_metadata_url=pool_metadata_url,
+            pool_metadata_hash=pool_metadata_hash, folder=folder,
+        )  # fmt: skip
 
     def retire_stake_pool(
         self,
-        remaining_epochs,
-        genesis_file,
-        cold_vkey,
-        cold_skey,
-        payment_skey,
-        payment_addr,
-        folder=None,
-        cleanup=False,
-    ):
-        """Retire a stake pool using the stake pool keys.
-
-        To retire the stake pool we need to:
-        - Create a deregistration certificate and
-        - Submit the certificate to the blockchain with a transaction.
-
-        The deregistration certificate contains the epoch in which we want to
-        retire the pool. This epoch must be after the current epoch and not
-        later than eMax epochs in the future, where eMax is a protocol
-        parameter.
-
-        Parameters
-        ----------
-        remaining_epochs : int
-            Epochs remaining before pool should be deregistered.
-        genesis_file : str or Path
-            Path to the genesis file.
-        cold_vkey : str or Path
-            Path to the pool's cold verification key.
-        cold_skey : str or Path
-            Path to the pool's cold signing key.
-        payment_skey : str or Path
-            Path to the payment signing key.
-        payment_addr : str
-            Address of the payment key.
-        folder : str, Path, optional
-            The directory where the generated files/certs will be placed.
-
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
-        """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
+        remaining_epochs: int,
+        genesis_file: PathLike | None,
+        cold_vkey: PathLike,
+        cold_skey: PathLike,
+        payment_skey: PathLike,
+        payment_addr: str,
+        folder: PathLike | None = None,
+        cleanup: bool = False,
+    ) -> str:
+        """Retire a stake pool after ``remaining_epochs``; return the transaction ID."""
         pool_cert = self.generate_stake_pool_deregistration_cert(
             remaining_epochs, genesis_file, cold_vkey, folder
         )
-        raw_tx = self.build_raw_transaction(
-            payment_addr,
-            witness_count=2,
-            certs=[pool_cert],
-            cleanup=cleanup,
-        )
+        raw_tx = None
+        try:
+            raw_tx = self.build_raw_transaction(
+                payment_addr, witness_count=2, certs=[pool_cert], folder=folder, cleanup=cleanup
+            )
+            signed_tx = self.sign_transaction(raw_tx, [cold_skey, payment_skey])
+            return self.submit_transaction(signed_tx, cleanup=cleanup)
+        finally:
+            if cleanup:
+                self._cleanup_file(pool_cert)
+                if raw_tx:
+                    self._cleanup_file(raw_tx)
 
-        # Apply signatures
-        signed_tx = self.sign_transaction(raw_tx, [cold_skey, payment_skey])
+    def get_stake_pool_id(self, cold_vkey: PathLike) -> str:
+        """Return the bech32 stake pool ID for a cold verification key."""
+        return self._run(
+            self._era("stake-pool", "id", "--cold-verification-key-file", cold_vkey)
+        ).stdout
 
-        # Send the transaction
-        self.submit_transaction(signed_tx, cleanup=cleanup)
-
-        # Delete the transaction files if specified.
-        if cleanup:
-            self._cleanup_file(pool_cert)
-            self._cleanup_file(raw_tx)
-
-    def get_stake_pool_id(self, cold_vkey) -> str:
-        """Return the stake pool ID associated with the supplied cold key.
-
-        Parameters
-        ----------
-        cold_vkey : str or Path
-            Path to the pool's cold verification key.
-
-        Returns
-        ----------
-        str
-            The stake pool id.
-        """
-        result = self.run_cli(
-            f"{self.cli} latest stake-pool id --cold-verification-key-file {cold_vkey}"
-        )
-        pool_id = result.stdout
-        return pool_id
-
-    def get_leadership_schedule(
-        self, genesis_file, pool_vrf_key, pool_id, current_epoch, next_epoch
-    ) -> str:
-        """Return the stake pool slot leadership schedule for the current
-        or next epoch (Note: This command takes a few minutes to complete)
-
-        Parameters
-        ----------
-        genesis_file : str or Path
-            Path to the Shelley genesis file.
-        pool_vrf_key : str or Path
-            Path to the pool's verification key.
-        pool_id : str
-            The stake pool id.
-        current_epoch : bool
-            Flag to indicate whether to query slots for the current epoch.
-        next_epoch : bool
-            Flag to indicate whether to query slots for the next epoch.
-
-        Returns
-        ----------
-        str
-            The slot leadership schedule for the current and/or next epoch.
-
-        --genesis ../relay1/mainnet-shelley-genesis.json --vrf-signing-key-file FAITH_vrf.skey --stake-pool-id 383696c7f29a9a49c1da49ed35bebbd6097cea5b58a95da5c7df27ee --next
-
-        """
-        # Must specify current or next epoch flag (but can't specify both)
-        if current_epoch:
-            flag = "--current "
-        elif next_epoch:
-            flag = "--next "
-        if flag == "":
-            raise NodeCLIError("Must set current_epoch or next_epoch argument to True.")
-
-        result = self.run_cli(
-            f"{self.cli} query leadership-schedule {self.network} "
-            f"--genesis {genesis_file} "
-            f"--vrf-signing-key-file {pool_vrf_key} "
-            f"--stake-pool-id {pool_id} "
-            f"{flag} --output-text"
-        )
-        schedule = result.stdout
-        return schedule
-
-    def claim_staking_rewards(
+    # ------------------------------------------------------- leadership
+    def leadership_schedule(
         self,
-        stake_addr,
-        stake_skey,
-        receive_addr,
-        payment_skey,
-        payment_addr=None,
-        offline=False,
-        cleanup=True,
-    ):
-        """Withdraw staking address rewards to a spending address.
+        genesis_file: PathLike,
+        pool_id: str,
+        which: Literal["current", "next"],
+        *,
+        vrf_skey_file: PathLike | None = None,
+        vrf_skey_text: str | None = None,
+    ) -> list[LeaderSlot]:
+        """Return the pool's leader slots for the current or next epoch, sorted by slot.
 
-        Thanks to @ATADA_Stakepool who's scripts greatly influenced the
-        development of this function. https://github.com/gitmachtl/scripts
-
-        Parameters
-        ----------
-        stake_addr : str
-            Staking address from which to withdraw the rewards.
-        stake_skey : str or Path
-            Path to the staking address signing key.
-        receive_addr : str
-            Spending address to receive the rewards.
-        payment_skey : str or Path
-            Path to the signing key for the account paying the tx fees.
-        payment_addr : str, optional
-            Optionally use a second account to pay the tx fees.
-        offline: bool, optional
-            Flag to indicate if the transactions is being generated offline.
-            If true (defaults to false), the transaction file is signed but
-            not sent.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
-        """
-
-        # Calculate the amount to withdraw.
-        rewards = self.get_rewards_balance(stake_addr)
-        if rewards <= 0.0:
-            raise NodeCLIError(f"No rewards availible in stake address {stake_addr}.")
-        withdrawal_str = f"{stake_addr}+{rewards}"
-
-        # Get a list of UTXOs and sort them in decending order by value.
-        if payment_addr is None:
-            payment_addr = receive_addr
-        utxos = self.get_utxos(payment_addr)
-        if len(utxos) < 1:
-            raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. "
-                f"Account {payment_addr} cannot pay transaction costs because "
-                "it does not contain any ADA."
-            )
-        utxos.sort(key=lambda k: k["Lovelace"], reverse=True)
-
-        # Build a transaction name
-        tx_name = datetime.now().strftime("claim_rewards_%Y-%m-%d_%Hh%Mm%Ss")
-
-        # Ensure the parameters file exists
-        self.get_protocol_parameters()
-
-        # Determine the TTL
-        tip = self.get_tip()
-        ttl = tip + self.ttl_buffer
-
-        # Iterate through the UTXOs until we have enough funds to cover the
-        # transaction. Also, create the tx_in string for the transaction.
-        tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-        utxo_total = 0
-        tx_in_str = ""
-        for idx, utxo in enumerate(utxos):
-            utxo_count = idx + 1
-            utxo_total += int(utxo["Lovelace"])
-            tx_in_str += f" --tx-in {utxo['TxHash']}#{utxo['TxIx']}"
-
-            # If the address receiving the funds is also paying the TX fee.
-            if payment_addr == receive_addr:
-                # Build a transaction draft
-                result = self.run_cli(
-                    f"{self.cli} latest transaction build-raw{tx_in_str} "
-                    f"--tx-out {receive_addr}+0 --ttl {ttl} --fee 999999 "
-                    f"--withdrawal {withdrawal_str} --out-file {tx_draft_file}"
-                )
-
-                if result.stderr:
-                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-                # Calculate the minimum fee
-                min_fee = self.calc_min_fee(
-                    tx_draft_file, utxo_count, tx_out_count=1, witness_count=2
-                )
-
-            # If another address is paying the TX fee.
-            else:
-                # Build a transaction draft
-                result = self.run_cli(
-                    f"{self.cli} latest transaction build-raw{tx_in_str} "
-                    f"--tx-out {receive_addr}+0 --tx-out {payment_addr}+0 "
-                    f"--ttl {ttl} --fee 999999 --withdrawal {withdrawal_str} "
-                    f"--out-file {tx_draft_file}"
-                )
-
-                if result.stderr:
-                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-                # Calculate the minimum fee
-                min_fee = self.calc_min_fee(
-                    tx_draft_file, utxo_count, tx_out_count=2, witness_count=2
-                )
-
-            # If we have enough in the UTXO we are done, otherwise, continue.
-            if utxo_total > min_fee:
-                break
-
-        if utxo_total < min_fee:
-            cost_ada = min_fee / 1_000_000
-            utxo_total_ada = utxo_total / 1_000_000
-            a = receive_addr if payment_addr == receive_addr else payment_addr
-            raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. "
-                f"Account {a} cannot pay transaction costs of {cost_ada} "
-                f"ADA because it only contains {utxo_total_ada} ADA."
-            )
-
-        # Build the transaction.
-        tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        if payment_addr == receive_addr:
-            # If the address receiving the funds is also paying the TX fee.
-            result = self.run_cli(
-                f"{self.cli} latest transaction build-raw{tx_in_str} "
-                f"--tx-out {receive_addr}+{utxo_total - min_fee + rewards} "
-                f"--ttl {ttl} --fee {min_fee} --withdrawal {withdrawal_str} "
-                f"--out-file {tx_raw_file}"
-            )
-        else:
-            # If another address is paying the TX fee.
-            result = self.run_cli(
-                f"{self.cli} latest transaction build-raw{tx_in_str} "
-                f"--tx-out {payment_addr}+{utxo_total - min_fee} "
-                f"--tx-out {receive_addr}+{rewards} "
-                f"--ttl {ttl} --fee {min_fee} --withdrawal {withdrawal_str} "
-                f"--out-file {tx_raw_file}"
-            )
-
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-        # Sign the transaction with both the payment and stake keys.
-        tx_signed_file = Path(self.working_dir) / (tx_name + ".signed")
-        self.run_cli(
-            f"{self.cli} latest transaction sign "
-            f"--tx-body-file {tx_raw_file} --signing-key-file {payment_skey} "
-            f"--signing-key-file {stake_skey} {self.network} "
-            f"--out-file {tx_signed_file}"
-        )
-
-        # Delete the intermediate transaction files if specified.
-        if cleanup:
-            self._cleanup_file(tx_draft_file)
-            self._cleanup_file(tx_raw_file)
-
-        # Submit the transaction
-        if not offline:
-            self.submit_transaction(tx_signed_file, cleanup)
-        else:
-            self.logger.info(f"Signed transaction file saved to: {tx_signed_file}")
-
-    def convert_itn_keys(self, itn_prv_key, itn_pub_key, folder=None) -> str:
-        """Convert ITN account keys to Shelley staking keys.
+        This takes minutes and has no timeout. An empty list means the pool is
+        not elected in any slot (only returned when cardano-cli exits 0).
 
         Parameters
         ----------
-        itn_prv_key : str or Path
-            Path to the ITN private key file.
-        itn_pub_key : str or Path
-            Path to the ITN public key file.
-        folder : str or Path, optional
-            The directory where the generated files/certs will be placed.
-
-        Returns
-        -------
-        str
-            New Shelley staking wallet address.
+        genesis_file : str or PathLike
+            Shelley genesis file of the network.
+        pool_id : str
+            56 lowercase hex chars or bech32 ``pool1...``.
+        which : "current" or "next"
+        vrf_skey_file : str or PathLike, optional
+            Path to the pool's VRF signing key.
+        vrf_skey_text : str, optional
+            The VRF signing key envelope (JSON text). Passed to cardano-cli on
+            stdin (``--vrf-signing-key-file /dev/stdin``), never on the command
+            line, in a file or in logs. Exactly one of the two key arguments is
+            required.
 
         Raises
         ------
+        ValueError
+            Invalid ``pool_id``/``which``/key arguments (the CLI is not run).
+        LeadershipScheduleNotReady
+            ``which="next"`` before the next epoch's schedule can be computed.
         NodeCLIError
-            If the private key is not in a known format.
+            Any other failure.
         """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Open the private key file to check its format.
-        prvkey = open(itn_prv_key).read()
-
-        # Convert the private key
-        skey_file = folder / (Path(itn_prv_key).stem + "_shelley_staking.skey")
-        if prvkey[:8] == "ed25519e":
-            self.run_cli(
-                f"{self.cli} key convert-itn-extended-key "
-                f"--itn-signing-key-file {itn_prv_key} "
-                f"--out-file {skey_file}"
-            )
-        elif prvkey[:8] == "ed25519b":
-            self.run_cli(
-                f"{self.cli} key convert-itn-bip32-key "
-                f"--itn-signing-key-file {itn_prv_key} "
-                f"--out-file {skey_file}"
-            )
-        elif prvkey[:7] == "ed25519":
-            self.run_cli(
-                f"{self.cli} key convert-itn-key "
-                f"--itn-signing-key-file {itn_prv_key} "
-                f"--out-file {skey_file}"
-            )
-        else:
-            raise NodeCLIError("Invalid ITN private key format.")
-
-        # Convert the public key
-        vkey_file = folder / (Path(itn_pub_key).stem + "_shelley_staking.vkey")
-        self.run_cli(
-            f"{self.cli} key convert-itn-key "
-            f"--itn-verification-key-file {itn_pub_key} "
-            f"--out-file {vkey_file}"
-        )
-
-        # Create the staking address
-        addr_file = folder / (Path(itn_pub_key).stem + "_shelley_staking.addr")
-        self.run_cli(
-            f"{self.cli} latest stake-address build "
-            f"--stake-verification-key-file {vkey_file} "
-            f"--out-file {addr_file} {self.network}"
-        )
-
-        # Read the file and return the staking address.
-        addr = self._load_text_file(addr_file).strip()
-        return addr
-
-    def get_rewards_balance(self, stake_addr) -> int:
-        """Return the balance in a Shelley staking rewards account.
-
-        Parameters
-        ----------
-        addr : str
-            Staking address.
-
-        Returns
-        ----------
-        int
-            Rewards balance in lovelaces.
-        """
-        result = self.run_cli(
-            f"{self.cli} query stake-address-info --address {stake_addr} {self.network}"
-        )
-        if "Failed" in result.stdout:
-            raise NodeCLIError(result.stdout)
-        if len(result.stderr) > 0:
-            raise NodeCLIError(result.stderr)
-        info = json.loads(result.stdout)
-        balance = sum(b["rewardAccountBalance"] for b in info)
-        return balance
-
-    def empty_account(self, to_addr, from_addr, key_file, offline=False, cleanup=True):
-        """Send all ADA contained in one address to another address.
-
-        Parameters
-        ----------
-        to_addr : str
-            Address to send the ADA to.
-        from_addr : str
-            Address to send the ADA from.
-        key_file : str or Path
-            Path to the send address signing key file.
-        offline: bool, optional
-            Flag to indicate if the transactions is being generated offline.
-            If true (defaults to false), the transaction file is signed but
-            not sent.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
-        """
-
-        # Get the address balance
-        bal = self.query_balance(from_addr)
-
-        # Build a transaction name
-        tx_name = datetime.now().strftime("empty_acct_%Y-%m-%d_%Hh%Mm%Ss")
-
-        # Get a list of UTxOs and create the tx_in string.
-        tx_in_str = ""
-        utxos = self.get_utxos(from_addr)
-        for utxo in utxos:
-            tx_in_str += f" --tx-in {utxo['TxHash']}#{utxo['TxIx']}"
-
-        # Determine the slot where the transaction will become invalid. Get the
-        # current slot number and add a buffer to it.
-        tip = self.get_tip()
-        ttl = tip + self.ttl_buffer
-
-        # Build a transaction draft
-        tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-        result = self.run_cli(
-            f"{self.cli} latest transaction build-raw{tx_in_str} "
-            f"--tx-out {to_addr}+{bal} "
-            f"--ttl {ttl} --fee 999999 --out-file {tx_draft_file}"
-        )
-
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-        # Calculate the minimum fee
-        min_fee = self.calc_min_fee(tx_draft_file, len(utxos), tx_out_count=1, witness_count=1)
-
-        if min_fee > bal:
+        validate_pool_id(pool_id)
+        if which not in ("current", "next"):
+            raise ValueError(f"which must be 'current' or 'next', not {which!r}")
+        if (vrf_skey_file is None) == (vrf_skey_text is None):
+            raise ValueError("Give exactly one of vrf_skey_file or vrf_skey_text.")
+        key_path = "/dev/stdin" if vrf_skey_text is not None else str(vrf_skey_file)
+        result = self._run(
+            ["query", "leadership-schedule", *self.network, "--genesis", genesis_file,
+             "--stake-pool-id", pool_id, "--vrf-signing-key-file", key_path, f"--{which}",
+             "--output-json"],
+            check=False,
+            timeout=None,
+            input=vrf_skey_text,
+        )  # fmt: skip
+        if result.returncode != 0:
+            if which == "next" and any(m in result.stderr for m in _NOT_READY_MARKERS):
+                raise LeadershipScheduleNotReady(result.args, result.returncode, result.stderr)
+            raise NodeCLIError(result.args, result.returncode, result.stderr)
+        try:
+            slots = [
+                LeaderSlot(slot=int(e["slotNumber"]), time=_parse_utc(e["slotTime"]))
+                for e in json.loads(result.stdout)
+            ]
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
             raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. "
-                f"Account {from_addr} cannot send {bal / 1_000_000} ADA plus "
-                f"fees of {min_fee / 1_000_000} ADA to account {to_addr} "
-                f"because it only contains {bal / 1_000_000.0} ADA."
+                result.args, result.returncode, f"Unparseable output: {result.stdout[:200]}"
+            ) from exc
+        return sorted(slots, key=lambda s: s.slot)
+
+    def get_leadership_schedule(
+        self,
+        genesis_file: PathLike,
+        pool_vrf_key: PathLike,
+        pool_id: str,
+        current_epoch: bool,
+        next_epoch: bool,
+    ) -> str:
+        """Deprecated: the schedule as cardano-cli's text table. Use :meth:`leadership_schedule`.
+
+        Raises :class:`NodeCLIError` on failure.
+        """
+        warnings.warn(
+            "get_leadership_schedule() is deprecated; use leadership_schedule().",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if current_epoch == next_epoch:
+            raise ValueError("Set exactly one of current_epoch or next_epoch to True.")
+        validate_pool_id(pool_id)
+        flag = "--current" if current_epoch else "--next"
+        return self._run(
+            ["query", "leadership-schedule", *self.network, "--genesis", genesis_file,
+             "--vrf-signing-key-file", pool_vrf_key, "--stake-pool-id", pool_id, flag,
+             "--output-text"],
+            timeout=None,
+        ).stdout  # fmt: skip
+
+    # ------------------------------------------------------- rewards
+    def get_rewards_balance(self, stake_addr: str) -> int:
+        """Return the rewards balance (lovelace) of a stake address (0 if unregistered)."""
+        info = self._run_json(
+            ["query", "stake-address-info", "--address", stake_addr, *self.network, "--output-json"]
+        )
+        return sum(int(b["rewardAccountBalance"]) for b in info)
+
+    def claim_staking_rewards(
+        self,
+        stake_addr: str,
+        stake_skey: PathLike,
+        receive_addr: str,
+        payment_skey: PathLike,
+        payment_addr: str | None = None,
+        offline: bool = False,
+        cleanup: bool = True,
+    ) -> str:
+        """Withdraw all rewards of ``stake_addr`` to ``receive_addr``.
+
+        Fees are paid by ``payment_addr`` (defaults to ``receive_addr``).
+        Returns the transaction ID if submitted, otherwise the signed tx file path.
+        """
+        rewards = self.get_rewards_balance(stake_addr)
+        if rewards <= 0:
+            raise NodeCLIError(f"No rewards available in stake address {stake_addr}.")
+        withdrawal = ["--withdrawal", f"{stake_addr}+{rewards}"]
+        if payment_addr is None:
+            payment_addr = receive_addr
+        same = payment_addr == receive_addr
+        utxos = sorted(
+            self.get_utxos(payment_addr, filter="Lovelace"),
+            key=lambda u: u["Lovelace"],
+            reverse=True,
+        )
+        if not utxos:
+            raise NodeCLIError(
+                f"Transaction failed due to insufficient funds. Account {payment_addr} cannot "
+                "pay transaction costs because it does not contain any ADA-only UTxO."
             )
-            # Maybe this should fail more gracefully, but higher level logic
-            # can also just catch the error and handle it.
-
-        # Build the transaction
-        tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        result = self.run_cli(
-            f"{self.cli} latest transaction build-raw{tx_in_str} "
-            f"--tx-out {to_addr}+{(bal - min_fee):.0f} "
-            f"--ttl {ttl} --fee {min_fee} --out-file {tx_raw_file}"
-        )
-
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-        # Sign the transaction with the signing key
-        tx_signed_file = self.sign_transaction(tx_raw_file, [key_file])
-
-        # Delete the intermediate transaction files if specified.
-        if cleanup:
-            self._cleanup_file(tx_raw_file)
-
-        # Submit the transaction
-        if not offline:
-            self.submit_transaction(tx_signed_file, cleanup)
-        else:
-            self.logger.info(f"Signed transaction file saved to: {tx_signed_file}")
-
-    def days2slots(self, days, genesis_file) -> int:
-        """Convert time in days to time in slots.
-
-        Parameters
-        ----------
-        days : float
-            The number of days to convert to the number of slots.
-        genesis_file : str or Path
-            Path to the Shelley genesis file.
-
-        Returns
-        -------
-        int
-            Nearest integer value of slots occuring in the specified duration.
-        """
-
-        # Convert days to seconds.
-        dur_secs = days * 24 * 60 * 60
-
-        # Get the info from the network genesis parameters.
-        json_data = self._load_text_file(genesis_file)
-        slot_dur_secs = json.loads(json_data)["slotLength"]
-
-        return int(dur_secs / slot_dur_secs)
-
-    def days2epochs(self, days, genesis_file) -> float:
-        """Convert time in days to time in epochs.
-
-        Parameters
-        ----------
-        days : float
-            The number of days to convert to the number of epochs.
-        genesis_file : str or Path
-            Path to the Shelley genesis file.
-
-        Returns
-        -------
-        float
-            Number of epochs occuring in the specified duration.
-        """
-
-        # Convert the days to the number of slots
-        dur_slots = self.days2slots(days, genesis_file)
-
-        # Get the info from the network genesis parameters.
-        json_data = self._load_text_file(genesis_file)
-        epoch_dur_slots = json.loads(json_data)["epochLength"]
-
-        return float(dur_slots) / epoch_dur_slots
-
-    def generate_policy(self, script_path) -> str:
-        """Generate a minting policy ID.
-
-        Parameters
-        ----------
-        script_path : str or Path
-            Path to the minting policy definition script.
-
-        Returns
-        -------
-        str
-            The minting policy id (script hash).
-        """
-
-        # Submit the transaction
-        result = self.run_cli(
-            f"{self.cli} latest transaction policyid  --script-file {script_path}"
-        )
-        return result.stdout
-
-    def _get_token_utxos(self, addr, policy_id, asset_names, quantities):
-        """Get a list of UTxOs that contain the desired assets.
-
-        Parameters
-        ----------
-        addr : str
-            The address containing the UTxOs with the desired assets.
-        policy_id : str
-            Policy ID for the assets (single policy only).
-        asset_names : list
-            List of asset names (hex format strings).
-        quantities : list
-            List of quantities (integers) of the tokens.
-        """
-
-        # Make a list of all asset names (unique!)
-        send_assets = {}
-        for name, amt in zip(asset_names, quantities):
-            asset = f"{policy_id}.{name}" if name else policy_id
-            if asset in send_assets:
-                send_assets[asset] += amt
-            else:
-                send_assets[asset] = amt
-
-        # Get a list of UTxOs for the transaction
-        utxos = []
-        input_str = ""
-        input_lovelace = 0
-        for i, asset in enumerate(send_assets.keys()):
-            # Find all the UTxOs containing the assets desired. This may take a
-            # while if there are a lot of tokens!
-            utxos_found = self.get_utxos(addr, filter=asset)
-
-            # Iterate through the UTxOs and only take enough needed to process
-            # the requested amount of tokens. Also, only create a list of unique
-            # UTxOs.
-            asset_count = 0
-            for utxo in utxos_found:
-                # UTxOs could show up twice if they contain multiple different
-                # assets. Only put them in the list once.
-                if utxo not in utxos:
-                    utxos.append(utxo)
-
-                    # If this is a unique UTxO being added to the list, keep
-                    # track of the total Lovelaces and add it to the
-                    # transaction input string.
-                    input_lovelace += int(utxo["Lovelace"])
-                    input_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
-
-                asset_count += int(utxo[asset])
-                if asset_count >= quantities[i]:
+        tx_name = self._tx_name("claim_rewards")
+        ttl = self._ttl()
+        tx_draft_file = self.working_dir / f"{tx_name}.draft"
+        tx_raw_file = self.working_dir / f"{tx_name}.raw"
+        draft_outs = _tx_out(receive_addr, 0)
+        if not same:
+            draft_outs += _tx_out(payment_addr, 0)
+        try:
+            selected: list[dict[str, Any]] = []
+            utxo_total = min_fee = 0
+            for utxo in utxos:
+                selected.append(utxo)
+                utxo_total += utxo["Lovelace"]
+                self._build_raw(
+                    [*_tx_ins(selected), *draft_outs, *withdrawal], ttl, 999_999, tx_draft_file
+                )
+                min_fee = self.calc_min_fee(tx_draft_file, witness_count=2)
+                if utxo_total > min_fee:
                     break
+            if utxo_total < min_fee:
+                raise self._insufficient(payment_addr, min_fee, utxo_total)
+            if same:
+                outs = _tx_out(receive_addr, utxo_total - min_fee + rewards)
+            else:
+                outs = [
+                    *_tx_out(payment_addr, utxo_total - min_fee),
+                    *_tx_out(receive_addr, rewards),
+                ]
+            self._build_raw([*_tx_ins(selected), *outs, *withdrawal], ttl, min_fee, tx_raw_file)
+            tx_signed_file = self.sign_transaction(tx_raw_file, [payment_skey, stake_skey])
+        finally:
+            if cleanup:
+                self._cleanup_file(tx_draft_file)
+                self._cleanup_file(tx_raw_file)
+        return self._submit_or_keep(tx_signed_file, offline, cleanup)
 
-            if asset_count < quantities[i]:
-                raise NodeCLIError(f"Not enought {asset} tokens availible.")
+    def empty_account(
+        self,
+        to_addr: str,
+        from_addr: str,
+        key_file: PathLike,
+        offline: bool = False,
+        cleanup: bool = True,
+    ) -> str:
+        """Send everything at ``from_addr`` (ADA and native assets) to ``to_addr``.
 
-        # If we get to this point, we have enough UTxOs to cover the requested
-        # tokens. Next we need to build lists of the output and return tokens.
-        output_tokens = {}
-        return_tokens = {}
+        Returns the transaction ID if submitted, otherwise the signed tx file path.
+        """
+        utxos = self.get_utxos(from_addr)
+        if not utxos:
+            raise NodeCLIError(f"Account {from_addr} is empty.")
+        bal = sum(u["Lovelace"] for u in utxos)
+        tokens: dict[str, int] = {}
         for utxo in utxos:
-            # Iterate through the UTxO entries.
-            for k in utxo.keys():
-                if k in ["TxHash", "TxIx", "Lovelace"]:
-                    pass  # These are the UTxO IDs in every UTxO.
-                elif k in send_assets:
-                    # These are the native assets requested.
-                    if k in output_tokens:
-                        output_tokens[k] += int(utxo[k])
-                    else:
-                        output_tokens[k] = int(utxo[k])
+            for key, qty in utxo.items():
+                if key not in ("TxHash", "TxIx", "Lovelace"):
+                    tokens[key] = tokens.get(key, 0) + qty
+        tx_name = self._tx_name("empty_acct")
+        ttl = self._ttl()
+        tx_draft_file = self.working_dir / f"{tx_name}.draft"
+        tx_raw_file = self.working_dir / f"{tx_name}.raw"
+        try:
+            self._build_raw(
+                [*_tx_ins(utxos), *_tx_out(to_addr, bal, tokens)], ttl, 999_999, tx_draft_file
+            )
+            min_fee = self.calc_min_fee(tx_draft_file, witness_count=1)
+            if min_fee > bal:
+                raise NodeCLIError(
+                    f"Transaction failed due to insufficient funds. Account {from_addr} cannot "
+                    f"pay fees of {min_fee / 1_000_000} ADA because it only contains "
+                    f"{bal / 1_000_000} ADA."
+                )
+            self._build_raw(
+                [*_tx_ins(utxos), *_tx_out(to_addr, bal - min_fee, tokens)],
+                ttl, min_fee, tx_raw_file,
+            )  # fmt: skip
+            tx_signed_file = self.sign_transaction(tx_raw_file, [key_file])
+        finally:
+            if cleanup:
+                self._cleanup_file(tx_draft_file)
+                self._cleanup_file(tx_raw_file)
+        return self._submit_or_keep(tx_signed_file, offline, cleanup)
 
-                    # If the UTxOs selected for the transaction contain more
-                    # tokens than requested, clip the number of output tokens
-                    # and put the remainder as returning tokens.
-                    if output_tokens[k] > send_assets[k]:
-                        return_tokens[k] = output_tokens[k] - send_assets[k]
-                        output_tokens[k] = send_assets[k]
+    # ------------------------------------------------------- time helpers
+    @staticmethod
+    def days2slots(days: float, genesis_file: PathLike) -> int:
+        """Convert a duration in days to slots (using the Shelley genesis slot length)."""
+        slot_dur_secs = json.loads(Path(genesis_file).read_text())["slotLength"]
+        return int(days * 24 * 60 * 60 / slot_dur_secs)
+
+    def days2epochs(self, days: float, genesis_file: PathLike) -> float:
+        """Convert a duration in days to epochs."""
+        epoch_dur_slots = json.loads(Path(genesis_file).read_text())["epochLength"]
+        return float(self.days2slots(days, genesis_file)) / epoch_dur_slots
+
+    # ------------------------------------------------------- native assets
+    def generate_policy(self, script_path: PathLike) -> str:
+        """Return the policy ID (script hash) of a minting policy script."""
+        return self._run(self._era("transaction", "policyid", "--script-file", script_path)).stdout
+
+    def _get_token_utxos(
+        self,
+        addr: str,
+        policy_id: str,
+        asset_names: Sequence[str],
+        quantities: Sequence[int],
+    ) -> tuple[list[dict[str, Any]], int, dict[str, int], dict[str, int]]:
+        """Select UTxOs holding the requested assets.
+
+        Returns (selected UTxOs, their lovelace, tokens to send, tokens to return).
+        """
+        send_assets: dict[str, int] = {}
+        for name, amt in zip(asset_names, quantities, strict=True):
+            asset = f"{policy_id}.{name}" if name else policy_id
+            send_assets[asset] = send_assets.get(asset, 0) + int(amt)
+
+        selected: list[dict[str, Any]] = []
+        input_lovelace = 0
+        for asset, wanted in send_assets.items():
+            asset_count = 0
+            for utxo in self.get_utxos(addr, filter=asset):
+                if utxo not in selected:
+                    selected.append(utxo)
+                    input_lovelace += utxo["Lovelace"]
+                asset_count += utxo[asset]
+                if asset_count >= wanted:
+                    break
+            if asset_count < wanted:
+                raise NodeCLIError(f"Not enough {asset} tokens available.")
+
+        output_tokens: dict[str, int] = {}
+        return_tokens: dict[str, int] = {}
+        for utxo in selected:
+            for key, qty in utxo.items():
+                if key in ("TxHash", "TxIx", "Lovelace"):
+                    continue
+                if key in send_assets:
+                    output_tokens[key] = output_tokens.get(key, 0) + qty
+                    if output_tokens[key] > send_assets[key]:
+                        return_tokens[key] = output_tokens[key] - send_assets[key]
+                        output_tokens[key] = send_assets[key]
                 else:
-                    # These are tokens that are not being requested so they just
-                    # need to go back to the wallet in another output.
-                    if k in return_tokens:
-                        return_tokens[k] += int(utxo[k])
-                    else:
-                        return_tokens[k] = int(utxo[k])
-
-        # Note: at this point output_tokens should be the same as send_assets.
-        # It was necessary to build another dict of output tokens as we
-        # iterated through the list of UTxOs for proper accounting.
-
-        # Return the computed results as a tuple to be used for building a token
-        # transaction.
-        return (input_str, input_lovelace, output_tokens, return_tokens)
+                    return_tokens[key] = return_tokens.get(key, 0) + qty
+        return (selected, input_lovelace, output_tokens, return_tokens)
 
     def build_send_tx(
         self,
-        to_addr,
-        from_addr,
-        quantity,
-        policy_id,
-        asset_name=None,
-        ada=0.0,
-        folder=None,
-        cleanup=True,
-    ):
-        """Build a transaction for sending an integer number of native assets
-        from one address to another.
+        to_addr: str,
+        from_addr: str,
+        quantity: int,
+        policy_id: str,
+        asset_name: str | None = None,
+        ada: float = 0.0,
+        folder: PathLike | None = None,
+        cleanup: bool = True,
+    ) -> str:
+        """Build a transaction sending ``quantity`` of one native asset; return the raw tx path.
 
-        Opinionated: Only send 1 type of Native Token at a time. Will only
-        combine additional ADA-only UTxOs when paying for the transactions fees
-        and minimum UTxO ADA values if needed.
-
-        Parameters
-        ----------
-        to_addr : str
-            Address to send the asset to.
-        from_addr : str
-            Address to send the asset from.
-        quantity : float
-            Integer number of assets to send.
-        policy_id : str
-            Policy ID of the asset to be sent.
-        asset_name : str, optional
-            Asset name if applicable (ASCII strings).
-        ada : float, optional
-            Optionally set the amount of ADA to be sent with the token.
-        folder : str or Path, optional
-            The working directory for the function.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
+        ``asset_name`` is the ASCII asset name (None or "" for an empty name).
+        ADA-only UTxOs are added only when needed for fees and minimum UTxO values.
         """
-
-        # This is a constant modifier to determine the minimum ADA for breaking
-        # off additional ADA into a separate UTxO. It essentially prevents
-        # oscillations at potential bifurcation points where adding or taking
-        # away a transaction output puts the extra ADA under or over the
-        # minimum UTxO due to transaction fees. This parameter may need to be
-        # tuned, but should be fairly small.
-        minMult = 1.1
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Make sure the qunatity is positive.
-        quantity = abs(quantity)
-
-        # Convert asset name to hex
-        asset_name = "".join(f"{c:02x}" for c in asset_name.encode("utf-8"))
-
-        # Get the required UTxO(s) for the requested token.
-        (
-            input_str,
-            input_lovelace,
-            output_tokens,
-            return_tokens,
-        ) = self._get_token_utxos(from_addr, policy_id, [asset_name], [quantity])
-
-        # Build token input and output strings
-        output_token_utxo_str = ""
-        for token in output_tokens.keys():
-            output_token_utxo_str += f" + {output_tokens[token]} {token}"
-        return_token_utxo_str = ""
-        for token in return_tokens.keys():
-            return_token_utxo_str += f" + {return_tokens[token]} {token}"
-
-        # Calculate the minimum ADA for the token UTxOs.
-        min_utxo_out = utils.minimum_utxo(self.get_protocol_parameters(), output_tokens.keys())
-        min_utxo_ret = utils.minimum_utxo(self.get_protocol_parameters(), return_tokens.keys())
-
-        # Lovelace to send with the Token
-        utxo_out = max([min_utxo_out, int(ada * 1_000_000)])
-
-        # Lovelaces to return to the wallet
-        utxo_ret = min_utxo_ret
-        if len(return_tokens) == 0:
-            utxo_ret = 0
-
-        # Determine the TTL
-        tip = self.get_tip()
-        ttl = tip + self.ttl_buffer
-
-        # Ensure the parameters file exists
+        min_mult = 1.1  # hysteresis against flip-flopping around the min UTxO
+        folder = self._folder(folder)
+        quantity = abs(int(quantity))
+        selected, input_lovelace, output_tokens, return_tokens = self._get_token_utxos(
+            from_addr, policy_id, [_hex_name(asset_name)], [quantity]
+        )
+        params = self.get_protocol_parameters()
+        utxo_out = max(utils.minimum_utxo(params, output_tokens.keys()), _ada_to_lovelace(ada))
+        utxo_ret = utils.minimum_utxo(params, return_tokens.keys()) if return_tokens else 0
+        ttl = self._ttl()
         min_utxo = self.get_min_utxo()
-
-        # Create a metadata string
-        meta_str = ""  # Maybe add later
-
-        # Get a list of Lovelace only UTxOs and sort them in ascending order
-        # by value. We may not end up needing these.
-        ada_utxos = self.get_utxos(from_addr, filter="Lovelace")
-        ada_utxos.sort(key=lambda k: k["Lovelace"], reverse=False)
-
-        # Create a name for the transaction files.
-        tx_name = datetime.now().strftime("tx_%Y-%m-%d_%Hh%Mm%Ss")
-        tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-
-        # Create a TX out string given the possible scenarios.
-        use_ada_utxo = False
-        if len(return_tokens) == 0:
-            if (input_lovelace - utxo_out) < minMult * min_utxo:
-                output_str = f'--tx-out "{to_addr}+0{output_token_utxo_str}" '
-            else:
-                output_str = (
-                    f'--tx-out "{to_addr}+0{output_token_utxo_str}" --tx-out "{from_addr}+0" '
-                )
-                use_ada_utxo = True
-        else:
-            if (input_lovelace - utxo_out - utxo_ret) < minMult * min_utxo:
-                output_str = (
-                    f'--tx-out "{to_addr}+0{output_token_utxo_str}" '
-                    f'--tx-out "{from_addr}+0{return_token_utxo_str}" '
-                )
-            else:
-                output_str = (
-                    f'--tx-out "{to_addr}+0{output_token_utxo_str}" '
-                    f'--tx-out "{from_addr}+0{return_token_utxo_str}" '
-                    f'--tx-out "{from_addr}+0" '
-                )
-                use_ada_utxo = True
-
-        # Calculate the minimum transaction fee as it is right now with only the
-        # minimum UTxOs needed for the tokens.
-        result = self.run_cli(
-            f"{self.cli} latest transaction build-raw {input_str}"
-            f"{output_str} --ttl {ttl} --fee 999999 {meta_str} "
-            f"--out-file {tx_draft_file}"
+        ada_utxos = sorted(
+            self.get_utxos(from_addr, filter="Lovelace"), key=lambda u: u["Lovelace"]
         )
 
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
+        def outputs(extra_ada: bool) -> list[str]:
+            outs = _tx_out(to_addr, 0, output_tokens)
+            if return_tokens:
+                outs += _tx_out(from_addr, 0, return_tokens)
+            if extra_ada:
+                outs += _tx_out(from_addr, 0)
+            return outs
 
-        min_fee = self.calc_min_fee(
-            tx_draft_file,
-            input_str.count("--tx-in "),
-            tx_out_count=output_str.count("--tx-out "),
-            witness_count=1,
-        )
-
-        # If we don't have enough ADA, we will have to add another UTxO to cover
-        # the transaction fees.
-        if input_lovelace < (min_fee + utxo_ret + utxo_out):
-            # Iterate through the UTxOs until we have enough funds to cover the
-            # transaction. Also, update the tx_in string for the transaction.
-            for idx, utxo in enumerate(ada_utxos):
-                input_lovelace += int(utxo["Lovelace"])
-                input_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
-
-                result = self.run_cli(
-                    f"{self.cli} latest transaction build-raw {input_str}"
-                    f"{output_str} --ttl {ttl} --fee 999999 {meta_str} "
-                    f"--out-file {tx_draft_file}"
-                )
-
-                if result.stderr:
-                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-                min_fee = self.calc_min_fee(
-                    tx_draft_file,
-                    input_str.count("--tx-in "),
-                    tx_out_count=output_str.count("--tx-out "),
-                    witness_count=1,
-                )
-
-                # If we don't have enough ADA here, then go ahead and add another
-                # ADA only UTxO.
-                if input_lovelace < (min_fee + utxo_ret + utxo_out):
-                    continue
-
-                # If we do have enough to cover the needed output and fees, check
-                # if we need to add a second UTxO with the extra ADA.
-                if (
-                    input_lovelace - (min_fee + utxo_ret + utxo_out) > minMult * min_utxo
-                    and output_str.count("--tx-out ") < 3
-                ):
-                    result = self.run_cli(
-                        f"{self.cli} latest transaction build-raw {input_str}"
-                        f"{output_str} --tx-out {from_addr}+0 "
-                        f"--ttl {ttl} --fee 999999 {meta_str} "
-                        f"--out-file {tx_draft_file}"
-                    )
-
-                    if result.stderr:
-                        raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-                    min_fee = self.calc_min_fee(
-                        tx_draft_file,
-                        input_str.count("--tx-in "),
-                        tx_out_count=output_str.count("--tx-out "),
-                        witness_count=1,
-                    )
-
-                    # Flag that we are using an extra ADA only UTxO.
-                    use_ada_utxo = True
-
-                # We should be good here
-                break  # <-- Important!
-
-        # Handle the error case where there is not enough inputs for the output
-        if input_lovelace < (min_fee + utxo_ret + utxo_out):
-            raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. Account "
-                f"{from_addr} needs an additional ADA only UTxO."
+        use_ada_utxo = input_lovelace - utxo_out - utxo_ret >= min_mult * min_utxo
+        tx_name = self._tx_name("tx")
+        tx_draft_file = folder / f"{tx_name}.draft"
+        tx_raw_file = folder / f"{tx_name}.raw"
+        try:
+            self._build_raw(
+                [*_tx_ins(selected), *outputs(use_ada_utxo)], ttl, 999_999, tx_draft_file
             )
-
-        # Figure out the amount of ADA to put with the different UTxOs.
-        # If we have tokens being returned to the wallet, only keep the minimum
-        # ADA in that UTxO and make an extra ADA only UTxO.
-        utxo_ret_ada = 0
-        if use_ada_utxo:
-            if len(return_tokens) == 0:
-                utxo_ret_ada = input_lovelace - utxo_out - min_fee
+            min_fee = self.calc_min_fee(tx_draft_file, witness_count=1)
+            if input_lovelace < min_fee + utxo_ret + utxo_out:
+                for utxo in ada_utxos:
+                    selected.append(utxo)
+                    input_lovelace += utxo["Lovelace"]
+                    self._build_raw(
+                        [*_tx_ins(selected), *outputs(use_ada_utxo)], ttl, 999_999, tx_draft_file
+                    )
+                    min_fee = self.calc_min_fee(tx_draft_file, witness_count=1)
+                    needed = min_fee + utxo_ret + utxo_out
+                    if input_lovelace < needed:
+                        continue
+                    if not use_ada_utxo and input_lovelace - needed > min_mult * min_utxo:
+                        use_ada_utxo = True
+                        self._build_raw(
+                            [*_tx_ins(selected), *outputs(True)], ttl, 999_999, tx_draft_file
+                        )
+                        min_fee = self.calc_min_fee(tx_draft_file, witness_count=1)
+                    break
+            if input_lovelace < min_fee + utxo_ret + utxo_out:
+                raise NodeCLIError(
+                    f"Transaction failed due to insufficient funds. Account {from_addr} needs "
+                    "an additional ADA-only UTxO."
+                )
+            utxo_ret_ada = 0
+            leftover = input_lovelace - utxo_ret - utxo_out - min_fee
+            if use_ada_utxo:
+                utxo_ret_ada = leftover
+            elif return_tokens:
+                utxo_ret += leftover
             else:
-                utxo_ret_ada = input_lovelace - utxo_ret - utxo_out - min_fee
-        else:
-            if len(return_tokens) == 0:
-                min_fee += input_lovelace - utxo_out - min_fee
-            else:
-                utxo_ret += input_lovelace - utxo_ret - utxo_out - min_fee
+                min_fee += leftover  # too little to return: goes to the fee
+            outs = _tx_out(to_addr, utxo_out, output_tokens)
+            if return_tokens:
+                outs += _tx_out(from_addr, utxo_ret, return_tokens)
+            if utxo_ret_ada > 0:
+                outs += _tx_out(from_addr, utxo_ret_ada)
+            self._build_raw([*_tx_ins(selected), *outs], ttl, min_fee, tx_raw_file)
+        finally:
+            if cleanup:
+                self._cleanup_file(tx_draft_file)
+        return str(tx_raw_file)
 
-        # Build the transaction to send to the blockchain.
-        token_return_utxo_str = ""
-        if utxo_ret > 0:
-            token_return_utxo_str = f'--tx-out "{from_addr}+{utxo_ret}{return_token_utxo_str}"'
-        token_return_ada_str = ""
-        if utxo_ret_ada > 0:
-            token_return_ada_str = f"--tx-out {from_addr}+{utxo_ret_ada}"
-        tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-
-        result = self.run_cli(
-            f"{self.cli} latest transaction build-raw {input_str}"
-            f'--tx-out "{to_addr}+{utxo_out}{output_token_utxo_str}" '
-            f"{token_return_utxo_str} {token_return_ada_str} "
-            f"--ttl {ttl} --fee {min_fee} "
-            f"--out-file {tx_raw_file}"
-        )
-
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-        # Delete the intermediate transaction files if specified.
-        if cleanup:
-            self._cleanup_file(tx_draft_file)
-
-        # Return the path to the raw transaction file.
-        return tx_raw_file
+    @staticmethod
+    def _check_assets(asset_names: Sequence[str], quantities: Sequence[int]) -> list[str]:
+        """Hex-encode names, keeping them aligned with quantities (no reordering)."""
+        hex_names = [_hex_name(n) for n in asset_names]
+        if len(set(hex_names)) != len(hex_names):
+            raise ValueError("Asset names must be unique.")
+        if not hex_names:
+            if len(quantities) != 1:
+                raise ValueError("Without asset names exactly one quantity is required.")
+        elif len(quantities) != len(hex_names):
+            raise ValueError("asset_names and quantities must have the same length.")
+        return hex_names
 
     def build_mint_transaction(
         self,
-        policy_id,
-        asset_names,
-        quantities,
-        payment_addr,
-        witness_count,
-        minting_script,
-        tx_metadata=None,
-        ada=0.0,
-        folder=None,
-        cleanup=True,
+        policy_id: str,
+        asset_names: Sequence[str],
+        quantities: Sequence[int],
+        payment_addr: str,
+        witness_count: int,
+        minting_script: PathLike,
+        tx_metadata: PathLike | None = None,
+        ada: float = 0.0,
+        folder: PathLike | None = None,
+        cleanup: bool = True,
     ) -> str:
-        """Build the transaction for minting a new native asset.
+        """Build a minting transaction; return the raw tx path.
 
-        Requires a running and synced node.
-
-        Parameters
-        ----------
-        policy_id : str
-            The minting policy ID (generated from the signature script).
-        asset_names : list
-            A list of asset names (ASCII strings).
-        quantities : list
-            A list of asset quantities.
-        payment_addr : str
-            The address paying the minting fees. Will also own the tokens.
-        witness_count : int
-            The number of signing keys.
-        minting_script:
-
-        tx_metadata : str or Path, optional
-            Path to the metadata stored in a JSON file.
-        ada : float, optional
-            Optionally set the amount of ADA to be included with the tokens.
-        folder : str or Path, optional
-            The working directory for the function. Will use the Shelley
-            object's working directory if node is given.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
-
-        Return
-        ------
-        str
-            Path to the mint transaction file generated.
+        ``asset_names`` are ASCII names, paired with ``quantities`` by position;
+        the minted tokens go to ``payment_addr``. Requires a running, synced node.
         """
-
-        # This is a constant modifier to determine the minimum ADA for breaking
-        # off additional ADA into a separate UTxO. It essentially prevents
-        # oscillations at potential bifurcation points where adding or taking
-        # away a transaction output puts the extra ADA under or over the
-        # minimum UTxO due to transaction fees. This parameter may need to be
-        # tuned bust should be fairly small.
-        minMult = 2.1
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
+        min_mult = 2.1
+        folder = self._folder(folder)
+        hex_names = self._check_assets(asset_names, quantities)
+        if any(int(q) < 1 for q in quantities):
+            raise ValueError("Invalid quantity for minting!")
+        if hex_names:
+            mint_tokens = {
+                f"{policy_id}.{n}": int(q) for n, q in zip(hex_names, quantities, strict=True)
+            }
         else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
+            mint_tokens = {policy_id: int(quantities[0])}
+        mint_value = " + ".join(f"{q} {a}" for a, q in mint_tokens.items())
 
-        # Convert asset names to hex strings
-        for n, name in enumerate(asset_names):
-            asset_names[n] = "".join(f"{c:02x}" for c in name.encode("utf-8"))
-
-        # Make sure all names are unique and the quantities match the names.
-        # Giving a name is optional. So, if no names, one quantitiy value is
-        # required.
-        asset_names = list(set(asset_names))
-        if len(asset_names) == 0:
-            if len(quantities) != 1:
-                raise NodeCLIError("Invalid list of quantities.")
-        else:
-            if len(quantities) != len(asset_names):
-                raise NodeCLIError("Invalid combination of names and quantities.")
-        for q in quantities:
-            if q < 1:
-                raise NodeCLIError("Invalid quantity for minting!")
-
-        # Get a list of ADA only UTXOs and sort them in ascending order by
-        # value.
-        utxos = self.get_utxos(payment_addr, filter="Lovelace")
-        utxos.sort(key=lambda k: k["Lovelace"], reverse=True)
-        if len(utxos) < 1:
-            raise NodeCLIError("No ADA only UTxOs for minting.")
-
-        # Determine the TTL
-        tip = self.get_tip()
-        ttl = tip + self.ttl_buffer
-
-        # Calculate the minimum UTxO
-        min_utxo = self.get_min_utxo()
-        mint_assets = [f"{policy_id}.{name}" for name in asset_names]
-        if len(mint_assets) == 0:
-            mint_assets = [policy_id]
-        min_love = utils.minimum_utxo(self.get_protocol_parameters(), mint_assets)
-
-        # Lovelace to send with the Token
-        utxo_out = max([min_love, int(ada * 1_000_000)])
-
-        # Create minting string
-        mint_str = ""
-        if len(asset_names) == 0:
-            mint_str += f"{quantities[0]} {policy_id}"
-        else:
-            for i, name in enumerate(asset_names):
-                sep = " + " if i != 0 else ""
-                mint_str += f"{sep}{quantities[i]} {policy_id}.{name}"
-
-        # Create a metadata string
-        meta_str = ""
-        if tx_metadata is not None:
-            meta_str = f"--metadata-json-file {tx_metadata}"
-
-        # Create a minting script string
-        script_str = f"--minting-script-file {minting_script}"
-
-        tx_name = datetime.now().strftime("tx_%Y-%m-%d_%Hh%Mm%Ss")
-        tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-
-        # Iterate through the ADA only UTxOs until we have enough funds to
-        # cover the transaction. Also, create the tx_in string for the
-        # transaction.
-        utxo_ret_ada = 0
-        utxo_total = 0
-        tx_in_str = ""
-        for idx, utxo in enumerate(utxos):
-            # Add an availible UTxO to the list and then check to see if we now
-            # have enough lovelaces to cover the transaction fees and what we
-            # want with the tokens.
-            utxo_count = idx + 1
-            utxo_total += int(utxo["Lovelace"])
-            tx_in_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
-
-            # Build a transaction draft with a single output.
-            result = self.run_cli(
-                f"{self.cli} latest transaction build-raw {tx_in_str}"
-                f'--tx-out "{payment_addr}+{utxo_total}+{mint_str}" '
-                f"--ttl {ttl} --fee 999999 "
-                f'--mint "{mint_str}" {script_str} {meta_str} '
-                f"--out-file {tx_draft_file}"
-            )
-
-            if result.stderr:
-                raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-            # Calculate the minimum fee for the transaction with a single
-            # minting output.
-            min_fee = self.calc_min_fee(
-                tx_draft_file,
-                utxo_count,
-                tx_out_count=1,
-                witness_count=witness_count,
-            )
-
-            # If we don't have enough ADA here, then go ahead and add another
-            # ADA only UTxO.
-            if utxo_total < (min_fee + utxo_out):
-                continue
-
-            # If we do have enough to cover the needed output and fees, check
-            # if we need to add a second UTxO with the extra ADA.
-            if utxo_total - (min_fee + utxo_out) > minMult * min_utxo:
-                # Create a draft transaction with an extra ADA only UTxO.
-                est_change = utxo_total - (min_fee + utxo_out)
-                result = self.run_cli(
-                    f"{self.cli} latest transaction build-raw {tx_in_str}"
-                    f'--tx-out "{payment_addr}+{utxo_total}+{mint_str}" '
-                    f'--tx-out "{payment_addr}+{est_change}" --ttl {ttl} '
-                    f'--fee 999999 --mint "{mint_str}" {script_str} '
-                    f"{meta_str} --out-file {tx_draft_file}"
-                )
-
-                if result.stderr:
-                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-                # Calculate the minimum fee for the transaction with an extra
-                # ADA only UTxO.
-                min_fee = self.calc_min_fee(
-                    tx_draft_file,
-                    utxo_count,
-                    tx_out_count=2,
-                    witness_count=witness_count,
-                )
-
-                # Save the amount of ADA that we are returning in a separate
-                # UTxO.
-                utxo_ret_ada = utxo_total - (min_fee + utxo_out)
-
-            else:
-                # If we are staying with the single UTxO result. Make sure any
-                # overages are just added to the output so the transaction
-                # balances.
-                utxo_out += utxo_total - (min_fee + utxo_out)
-
-            # We should be good to go here.
-            break
-
-        # Handle the error case where there is not enough inputs for the output
-        if utxo_total < (min_fee + utxo_out):
-            cost_ada = (min_fee + utxo_out) / 1_000_000
-            utxo_total_ada = utxo_total / 1_000_000
-            raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. Account "
-                f"{payment_addr} cannot pay tranction costs of {cost_ada} "
-                f"ADA because it only contains {utxo_total_ada} ADA."
-            )
-
-        # Build the transaction to send to the blockchain.
-        token_return_ada_str = ""
-        if utxo_ret_ada > 0:
-            token_return_ada_str = f"--tx-out {payment_addr}+{utxo_ret_ada}"
-        tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        result = self.run_cli(
-            f"{self.cli} latest transaction build-raw {tx_in_str}"
-            f'--tx-out "{payment_addr}+{utxo_out}+{mint_str}" '
-            f"{token_return_ada_str} --ttl {ttl} --fee {min_fee} "
-            f'--mint "{mint_str}" {script_str} {meta_str} '
-            f"--out-file {tx_raw_file}"
+        utxos = sorted(
+            self.get_utxos(payment_addr, filter="Lovelace"),
+            key=lambda u: u["Lovelace"],
+            reverse=True,
         )
+        if not utxos:
+            raise NodeCLIError("No ADA-only UTxOs for minting.")
+        ttl = self._ttl()
+        min_utxo = self.get_min_utxo()
+        utxo_out = max(
+            utils.minimum_utxo(self.get_protocol_parameters(), mint_tokens.keys()),
+            _ada_to_lovelace(ada),
+        )
+        extra = ["--mint", mint_value, "--mint-script-file", str(minting_script)]
+        if tx_metadata is not None:
+            extra += ["--metadata-json-file", str(tx_metadata)]
 
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-        # Delete the intermediate transaction files if specified.
-        if cleanup:
-            self._cleanup_file(tx_draft_file)
-
-        # Return the path to the raw transaction file.
-        return tx_raw_file
+        tx_name = self._tx_name("tx")
+        tx_draft_file = folder / f"{tx_name}.draft"
+        tx_raw_file = folder / f"{tx_name}.raw"
+        try:
+            selected: list[dict[str, Any]] = []
+            utxo_total = min_fee = utxo_ret_ada = 0
+            for utxo in utxos:
+                selected.append(utxo)
+                utxo_total += utxo["Lovelace"]
+                token_out = _tx_out(payment_addr, utxo_total, mint_tokens)
+                self._build_raw(
+                    [*_tx_ins(selected), *token_out, *extra], ttl, 999_999, tx_draft_file
+                )
+                min_fee = self.calc_min_fee(tx_draft_file, witness_count=witness_count)
+                if utxo_total < min_fee + utxo_out:
+                    continue
+                if utxo_total - (min_fee + utxo_out) > min_mult * min_utxo:
+                    est_change = utxo_total - (min_fee + utxo_out)
+                    self._build_raw(
+                        [*_tx_ins(selected), *token_out, *_tx_out(payment_addr, est_change),
+                         *extra],
+                        ttl, 999_999, tx_draft_file,
+                    )  # fmt: skip
+                    min_fee = self.calc_min_fee(tx_draft_file, witness_count=witness_count)
+                    utxo_ret_ada = utxo_total - (min_fee + utxo_out)
+                else:
+                    utxo_out = utxo_total - min_fee
+                break
+            if utxo_total < min_fee + utxo_out:
+                raise self._insufficient(payment_addr, min_fee + utxo_out, utxo_total)
+            outs = _tx_out(payment_addr, utxo_out, mint_tokens)
+            if utxo_ret_ada > 0:
+                outs += _tx_out(payment_addr, utxo_ret_ada)
+            self._build_raw([*_tx_ins(selected), *outs, *extra], ttl, min_fee, tx_raw_file)
+        finally:
+            if cleanup:
+                self._cleanup_file(tx_draft_file)
+        return str(tx_raw_file)
 
     def build_burn_transaction(
         self,
-        policy_id,
-        asset_names,
-        quantities,
-        payment_addr,
-        witness_count,
-        minting_script,
-        tx_metadata=None,
-        folder=None,
-        cleanup=True,
+        policy_id: str,
+        asset_names: Sequence[str],
+        quantities: Sequence[int],
+        payment_addr: str,
+        witness_count: int,
+        minting_script: PathLike,
+        tx_metadata: PathLike | None = None,
+        folder: PathLike | None = None,
+        cleanup: bool = True,
     ) -> str:
-        """Build the transaction for burning a native asset.
+        """Build a transaction burning native assets held by ``payment_addr``; return its path.
 
+        Quantities may be given as positive or negative numbers.
         Requires a running and synced node.
-
-        Parameters
-        ----------
-        policy_id : str
-            The minting policy ID generated from the signature script--the
-            same for all assets.
-        asset_names : list
-            List of asset names (same size as quantity list) [ASCII strings].
-        quantities : list
-            List of the numbers of each asset to burn.
-        payment_addr : str
-            The address paying the minting fees. Will also contain the tokens.
-        witness_count : int
-            The number of signing keys.
-        tx_metadata : str or Path, optional
-            Path to the metadata stored in a JSON file.
-        folder : str or Path, optional
-            The working directory for the function. Will use the Shelley
-            object's working directory if node is given.
-        cleanup : bool, optional
-            Flag that indicates if the temporary transaction files should be
-            removed when finished (defaults to True).
-
-        Return
-        ------
-        str
-            Path to the mint transaction file generated.
         """
-
-        # Get a working directory to store the generated files and make sure
-        # the directory exists.
-        if folder is None:
-            folder = self.working_dir
-        else:
-            folder = Path(folder)
-            folder.mkdir(parents=True, exist_ok=True)
-
-        # Convert asset names to hex strings
-        for n, name in enumerate(asset_names):
-            asset_names[n] = "".join(f"{c:02x}" for c in name.encode("utf-8"))
-
-        # Make sure all names are unique and the quantities match the names.
-        # Giving a name is optional. So, if no names, one quantitiy value is
-        # required.
-        asset_names = list(set(asset_names))
-        if len(asset_names) == 0:
-            if len(quantities) != 1:
-                raise NodeCLIError("Invalid list of quantities.")
-        else:
-            if len(quantities) != len(asset_names):
-                raise NodeCLIError("Invalid combination of names and quantities.")
-
-        # Users may send the quantities in as negative values since we are
-        # burining. However, the quantities must be positive for the
-        # calculations prior to the transaction. The negative sign will be
-        # added to the mint inputs appropriately.
-        quantities = [abs(q) for q in quantities]
-
-        # Get the required UTxO(s) for the requested token.
-        (
-            input_str,
-            input_lovelace,
-            output_tokens,
-            return_tokens,
-        ) = self._get_token_utxos(payment_addr, policy_id, asset_names, quantities)
-
-        # Determine the TTL
-        tip = self.get_tip()
-        ttl = tip + self.ttl_buffer
-
-        # Get the minimum ADA only UTxO size.
+        folder = self._folder(folder)
+        hex_names = self._check_assets(asset_names, quantities)
+        quantities = [abs(int(q)) for q in quantities]
+        selected, input_lovelace, burn_tokens, return_tokens = self._get_token_utxos(
+            payment_addr, policy_id, hex_names or [""], quantities
+        )
+        ttl = self._ttl()
         min_utxo = self.get_min_utxo()
-
-        # Create transaction strings for the tokens. The minting input string
-        # and the UTxO string for any remaining tokens.
-        burn_str = ""
-        token_utxo_str = ""
-        for i, asset in enumerate(output_tokens.keys()):
-            sep = " + " if i != 0 else ""
-            burn_str += f"{sep}{-1 * output_tokens[asset]} {asset}"
-        for asset in return_tokens.keys():
-            token_utxo_str += f" + {return_tokens[asset]} {asset}"
-
-        # Create a metadata string
-        meta_str = ""
+        burn_value = " + ".join(f"{-q} {a}" for a, q in burn_tokens.items())
+        extra = ["--mint", burn_value, "--mint-script-file", str(minting_script)]
         if tx_metadata is not None:
-            meta_str = f"--metadata-json-file {tx_metadata}"
-
-        # Create a minting script string
-        script_str = f"--minting-script-file {minting_script}"
-
-        # Calculate the minimum fee and UTxO sizes for the transaction as it is
-        # right now with only the minimum UTxOs needed for the tokens.
-        tx_name = datetime.now().strftime("tx_%Y-%m-%d_%Hh%Mm%Ss")
-        tx_draft_file = Path(self.working_dir) / (tx_name + ".draft")
-        result = self.run_cli(
-            f"{self.cli} latest transaction build-raw {input_str}"
-            f'--tx-out "{payment_addr}+{input_lovelace}{token_utxo_str}" '
-            f'--ttl {ttl} --fee 999999 --mint "{burn_str}" {script_str} {meta_str} '
-            f"--out-file {tx_draft_file}"
-        )
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-        min_fee = self.calc_min_fee(
-            tx_draft_file,
-            utxo_count := input_str.count("--tx-in "),
-            tx_out_count=1,
-            witness_count=witness_count,
-        )
+            extra += ["--metadata-json-file", str(tx_metadata)]
         min_utxo_ret = utils.minimum_utxo(self.get_protocol_parameters(), return_tokens.keys())
 
-        # If we don't have enough ADA, we will have to add another UTxO to cover
-        # the transaction fees.
-        if input_lovelace < min_fee + min_utxo_ret:
-            # Get a list of Lovelace only UTxOs and sort them in ascending order
-            # by value.
-            ada_utxos = self.get_utxos(payment_addr, filter="Lovelace")
-            ada_utxos.sort(key=lambda k: k["Lovelace"], reverse=False)
+        tx_name = self._tx_name("tx")
+        tx_draft_file = folder / f"{tx_name}.draft"
+        tx_raw_file = folder / f"{tx_name}.raw"
 
-            # Iterate through the UTxOs until we have enough funds to cover the
-            # transaction. Also, update the tx_in string for the transaction.
-            for utxo in ada_utxos:
-                utxo_count += 1
-                input_lovelace += int(utxo["Lovelace"])
-                input_str += f"--tx-in {utxo['TxHash']}#{utxo['TxIx']} "
+        def draft_fee() -> int:
+            self._build_raw(
+                [*_tx_ins(selected), *_tx_out(payment_addr, input_lovelace, return_tokens),
+                 *extra],
+                ttl, 999_999, tx_draft_file,
+            )  # fmt: skip
+            return self.calc_min_fee(tx_draft_file, witness_count=witness_count)
 
-                # Build a transaction draft
-                result = self.run_cli(
-                    f"{self.cli} latest transaction build-raw {input_str}"
-                    f'--tx-out "{payment_addr}+{input_lovelace}{token_utxo_str}" '
-                    f'--ttl {ttl} --fee 999999 --mint "{burn_str}" {script_str} {meta_str} '
-                    f"--out-file {tx_draft_file}"
+        try:
+            min_fee = draft_fee()
+            if input_lovelace < min_fee + min_utxo_ret:
+                ada_utxos = sorted(
+                    self.get_utxos(payment_addr, filter="Lovelace"), key=lambda u: u["Lovelace"]
                 )
-                if result.stderr:
-                    raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-                # Calculate the minimum fee
-                min_fee = self.calc_min_fee(
-                    tx_draft_file,
-                    utxo_count,
-                    tx_out_count=1,
-                    witness_count=witness_count,
+                for utxo in ada_utxos:
+                    selected.append(utxo)
+                    input_lovelace += utxo["Lovelace"]
+                    min_fee = draft_fee()
+                    if input_lovelace > min_fee + min_utxo_ret:
+                        break
+            if input_lovelace < min_fee + min_utxo_ret:
+                raise NodeCLIError(
+                    f"Transaction failed due to insufficient funds. Account {payment_addr} "
+                    "needs an additional ADA-only UTxO."
                 )
-
-                # If we have enough Lovelaces to cover the transaction, we can stop
-                # iterating through the UTxOs.
-                if input_lovelace > (min_fee + min_utxo_ret):
-                    break
-
-        # Handle the error case where there is not enough inputs for the output
-        if input_lovelace < min_fee + min_utxo_ret:
-            raise NodeCLIError(
-                f"Transaction failed due to insufficient funds. Account "
-                f"{payment_addr} needs an additional ADA only UTxO."
-            )
-
-        # Build the transaction to the blockchain.
-        utxo_amt = input_lovelace - min_fee
-        if utxo_amt < min_utxo:
-            min_fee = utxo_amt
-            utxo_amt = 0
-        tx_raw_file = Path(self.working_dir) / (tx_name + ".raw")
-        result = self.run_cli(
-            f"{self.cli} latest transaction build-raw {input_str}"
-            f'--tx-out "{payment_addr}+{utxo_amt}{token_utxo_str}" '
-            f'--ttl {ttl} --fee {min_fee} --mint "{burn_str}" {script_str} {meta_str} '
-            f"--out-file {tx_raw_file}"
-        )
-        if result.stderr:
-            raise NodeCLIError(f"Unable to build raw transaction: {result.stderr}")
-
-        # Delete the intermediate transaction files if specified.
-        if cleanup:
-            self._cleanup_file(tx_draft_file)
-
-        # Return the path to the raw transaction file.
-        return tx_raw_file
-
-
-if __name__ == "__main__":
-    # Not used as a script
-    pass
+            utxo_amt = input_lovelace - min_fee
+            if not return_tokens and utxo_amt < min_utxo:
+                min_fee, utxo_amt = input_lovelace, 0  # too little to return: goes to the fee
+            outs = _tx_out(payment_addr, utxo_amt, return_tokens) if utxo_amt > 0 else []
+            self._build_raw([*_tx_ins(selected), *outs, *extra], ttl, min_fee, tx_raw_file)
+        finally:
+            if cleanup:
+                self._cleanup_file(tx_draft_file)
+        return str(tx_raw_file)
