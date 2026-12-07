@@ -73,6 +73,14 @@ def test_connection_error_raises(http, monkeypatch):
         http.get_settings()
 
 
+def test_non_json_success_body_raises(http):
+    resp = FakeResponse(200)
+    resp.content, resp.text = b"<html>", "<html>"
+    http.responses.append(resp)
+    with pytest.raises(WalletError, match="not JSON"):
+        http.get_settings()
+
+
 def test_forget_transaction_uses_delete(http):
     http.responses.append(FakeResponse(204))
     assert http.forget_transaction("w1", "tx1") is None

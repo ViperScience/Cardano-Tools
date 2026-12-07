@@ -10,21 +10,33 @@ You can install Cardano Tools from PyPI:
 pip install cardano-tools
 ```
 
-The Cardano Tools package supports Python 3.9 and above.
+Cardano Tools supports Python 3.10 – 3.13.
+
+### Tested versions
+
+| Component | Version |
+|---|---|
+| cardano-node | 11.1.3 |
+| cardano-cli | 11.2.3.0 (shipped with node 11.1.3) |
+| cardano-wallet | API of `v2026-10-07` |
+
+`NodeCLI` logs a warning when it finds a different cardano-cli version
+(`check_version=False` skips the check). Upgrading from 2.x? Read the
+[changelog](CHANGELOG.md): 3.0 raises on every failure.
 
 ## Usage
 
-The library provides objects for interfacing with different parts of the Cardano ecosystem: the node, the node CLI, and the wallet server. The basic usage is outlined below. For more help see the [example scripts](https://gitlab.com/viper-staking/cardano-tools/-/tree/master/examples) and browse through the code.
+The library provides objects for interfacing with different parts of the Cardano ecosystem: the node, the node CLI, and the wallet server. The basic usage is outlined below. For more help see the [example scripts](https://gitlab.com/viperscience/cardano-tools/-/tree/main/examples) and browse through the code.
 
 The cardano-node and cardano-wallet applications can be run natively, by installing them on your local machine, or via Docker. 
 
 ### Native Cardano Binaries
 
-To run the Cardano node and wallet binaries on your local machine, follow the installation instructions in the respective GitHub README: [cardano-node](https://github.com/input-output-hk/cardano-node), [cardano-wallet](https://github.com/input-output-hk/cardano-wallet).
+To run the Cardano node and wallet binaries on your local machine, follow the installation instructions in the respective GitHub README: [cardano-node](https://github.com/IntersectMBO/cardano-node), [cardano-wallet](https://github.com/cardano-foundation/cardano-wallet).
 
 ### Docker Cardano Binaries
 
-To avoid building and installing the Cardano node and wallet binaries on your local machine, IOG provides prebuilt Docker containers with a corresponding Docker [Compose](https://github.com/input-output-hk/cardano-wallet/blob/master/docker-compose.yml) file. Download this file somewhere on your local machine.
+To avoid building and installing the Cardano node and wallet binaries on your local machine, IOG provides prebuilt Docker containers with a corresponding Docker [Compose](https://github.com/cardano-foundation/cardano-wallet/blob/master/run/docker-compose.yml) file. Download this file somewhere on your local machine.
 
 **NOTE**: Some cardano-cli commands require files to be provided. This poses a problem, as Cardano Tools runs from the local filesystem and the CLI runs within Docker. In order to share files between the two environments, we must setup a bind volume in the cardano-node docker container, which will link a local directory to a directory within the docker container. To do this, we must edit the docker-compose.yml file. The cardano-node section will look like this:
 
@@ -89,30 +101,77 @@ To run the node as a block producer, supply the additional parameters to the `Ca
 
 A running node may then be later stopped by calling `node.stop()` which sends the `SIGINT` signal to the node process. This allows the node to shutdown gracefully by closing the database files and results in faster startup times during the next run. This feature may be useful for using Python to automate node restarts.
 
-See the [official cardano-node GitHub repository](https://github.com/input-output-hk/cardano-node) for details on the necessary arguments and files needed for operating the node as well as how to install the binary.
+See the [official cardano-node GitHub repository](https://github.com/IntersectMBO/cardano-node) for details on the necessary arguments and files needed for operating the node as well as how to install the binary.
 
 ### The Cardano-Node CLI
-The Cardano-Tools `NodeCLI` object provides a wrapped interface to functionality within the Cardano CLI. Raw methods are wrapped and provide a simple way to get results from CLI commands into your Python scripts. Also, common tasks that require multiple CLI commands are combined into easy to call methods.
+The `NodeCLI` object wraps `cardano-cli`. Simple queries return Python values, and common multi-step tasks (payments, pool registration, minting) are single method calls.
 
-    cli = NodeCLI(
-        binary="/usr/local/bin/cardano-cli",
-        socket="/home/nalyd88/ViperStaking/cardano-node/db/node.socket",
-        working_dir=os.getcwd(),
-        ttl_buffer=1000,          # optional (default 1000)
-        network="--mainnet",      # optional (default --mainnet)
-        era="--mary-era",         # optional (default --mary-era)
-    )
+```python
+from cardano_tools import NodeCLI, NodeCLIError
 
-    print(f"Tip = {cli.get_tip()}")
+cli = NodeCLI(
+    "/usr/local/bin/cardano-cli",
+    "/run/cardano/node.socket",
+    "/var/lib/cardano-tools",          # working directory for generated files
+    network="--testnet-magic 1",       # default "--mainnet"; a list also works
+    # check_version=True, ttl_buffer=1000, era="latest", timeout=60
+)
+
+tip = cli.tip()                        # Tip(slot, epoch, era, block, hash, sync_progress, ...)
+print(tip.epoch, tip.slot, tip.sync_progress)
+```
+
+Commands run as argument lists, never through a shell. The node socket goes
+into each child process's environment (`os.environ` is never changed), so
+several `NodeCLI` objects and threads can be used at once.
+
+**Every failure raises.** A non-zero cardano-cli exit, a missing binary or a
+timeout raises `NodeCLIError`, which carries `.returncode`, `.stderr` and
+`.cli_args`:
+
+```python
+try:
+    utxos = cli.get_utxos(addr)
+except NodeCLIError as err:
+    log.error("query failed (%s): %s", err.returncode, err.stderr)
+```
+
+#### Leadership schedule
+
+```python
+from cardano_tools import LeadershipScheduleNotReady
+
+slots = cli.leadership_schedule(
+    "/etc/cardano/shelley-genesis.json",
+    "pool1...",                         # bech32 or 56-char hex; validated first
+    "current",                          # or "next"
+    vrf_skey_file="/keys/vrf.skey",
+)
+for s in slots:                         # sorted LeaderSlot(slot, time) in UTC
+    print(s.slot, s.time.isoformat())
+
+try:
+    nxt = cli.leadership_schedule(genesis, pool_id, "next", vrf_skey_text=vrf_json)
+except LeadershipScheduleNotReady:
+    pass  # retry later in the epoch
+```
+
+An empty list means zero blocks and is only returned when cardano-cli succeeds.
+`vrf_skey_text` passes the key envelope on stdin (`/dev/stdin`), so the
+plaintext key never touches the disk, the command line or the logs. The query
+takes minutes and has no timeout. For `"next"`, cardano-cli can only compute
+the schedule late in the epoch (about the last 30%); before that you get
+`LeadershipScheduleNotReady`.
 
 #### Managing Wallets
 Many common tasks like checking balances and sending ADA are provided.
 
-    # Get and print the ADA balance in an address
-    addr = open(working_dir + "/mywallet.addr", 'r').read()
+    # Get and print the balance (lovelace) of an address
+    addr = (working_dir / "mywallet.addr").read_text().strip()
     print(cli.query_balance(addr))
 
-    # Get and display all the UTxOs currently in a address
+    # Get and display all the UTxOs currently at an address. Each is a dict with
+    # "TxHash", "TxIx", "Lovelace" and one "<policy>.<name>" key per native asset.
     print(json.dumps(cli.get_utxos(addr), indent=4, sort_keys=True))
 
     # Send ADA
@@ -120,7 +179,7 @@ Many common tasks like checking balances and sending ADA are provided.
     to_addr = "addr_test1qpzft..."
     from_addr = "addr_test1qrjpd..."
     amt_ada = 10
-    cli.send_payment(amt_ada, to_addr, from_addr, key_file)
+    txid = cli.send_payment(amt_ada, to_addr, from_addr, key_file)
 
 #### Stake Pool Management
 The Cardano-Tools library provides tools to help Cardano Stake-Pool Operators (SPOs) setup and maintain pools.
@@ -298,7 +357,11 @@ Sending an NFT is also covered.
     txid = cli.submit_transaction(signed_tx)
 
 ### The Cardano Wallet
-The Cardano-Tools library contains an interface to the [Cardano wallet back end](https://github.com/input-output-hk/cardano-wallet), which may be accessed via either the CLI or through HTTP requests.
+The Cardano-Tools library contains an interface to the [Cardano wallet back end](https://github.com/cardano-foundation/cardano-wallet), which may be accessed via either the CLI or through HTTP requests.
+
+All wallet methods raise `WalletError` (with `.status_code` and the wallet's
+error `.code`) on failure. HTTP requests time out after 30 s by default
+(`WalletHTTP(..., timeout=...)`).
 
 #### CLI
 
@@ -352,7 +415,7 @@ The modules include detailed logging for debugging. To enable most log messages,
 
     logging.basicConfig(level=logging.DEBUG)
 
-The [example scripts](https://gitlab.com/viper-staking/cardano-tools/-/tree/master/examples) illustrate how to enable logging.
+The [example scripts](https://gitlab.com/viperscience/cardano-tools/-/tree/main/examples) illustrate how to enable logging.
 
 ## Contributing
 
@@ -366,6 +429,30 @@ Run the unit tests (they use a fake `cardano-cli`, no node required):
 
     uv run pytest --cov=cardano_tools --cov-report term-missing
 
+Unit tests replay real cardano-cli output stored in `tests/fixtures/cli`.
+`scripts/capture-fixtures.sh` regenerates those fixtures from a real CLI and a
+testnet node.
+
+Integration tests use the installed binaries and a synced **testnet** node.
+They are not run in CI, and the script refuses to run against mainnet:
+
+    CT_CARDANO_CLI=~/.local/bin/cardano-cli \
+    CT_CARDANO_NODE=~/.local/bin/cardano-node \
+    CT_NODE_SOCKET=/path/to/preprod/node.socket \
+    CT_SHELLEY_GENESIS=/path/to/preprod/shelley-genesis.json \
+    CT_POOL_ID=pool1... CT_VRF_SKEY=/path/to/vrf.skey \
+    CT_TEST_PAYMENT_ADDR=addr_test1... CT_TEST_PAYMENT_SKEY=/path/to/payment.skey \
+    CT_ALLOW_TX=1 \
+    scripts/integration-test.sh
+
+Only `CT_CARDANO_CLI` and `CT_NODE_SOCKET` are required. Tests whose variables
+are unset are skipped, `CT_NETWORK` defaults to preprod (`--testnet-magic 1`),
+and results are written to `reports/integration.xml`.
+
+Releases: bump the version in `pyproject.toml`, update `CHANGELOG.md`, then push
+a `vX.Y.Z` tag. CI builds the package and publishes it to PyPI with trusted
+publishing.
+
 Lint, format and build:
 
     uv run ruff check
@@ -374,8 +461,8 @@ Lint, format and build:
 
 ## Contributors
 
-This project is developed and maintained by the team at [Viper Staking](https://viperstaking.com/).
+This project is developed and maintained by the team at [Viper Science](https://gitlab.com/viperscience).
 
 ## Related Projects
 
-The Cardano-Tools library is also used in the official [Viper Staking Docker containers](https://gitlab.com/viper-staking/docker-containers).
+The Cardano-Tools library is also used in the official [Viper Science Docker containers](https://gitlab.com/viperscience/docker-containers).

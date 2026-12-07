@@ -99,7 +99,10 @@ class WalletHTTP:
             )
         if not r.content:
             return None
-        return r.json()
+        try:
+            return r.json()
+        except ValueError as exc:
+            raise WalletError(f"{method} {url}: response is not JSON: {r.text[:200]}") from exc
 
     # ---- settings / network ---------------------------------------------------
     def get_settings(self) -> dict:

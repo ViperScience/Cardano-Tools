@@ -1,6 +1,6 @@
 [project]
 name = "cardano-tools"
-version = "2.1.0"
+version = "3.0.0"
 description = "A collection of tools to enable development in the Cardano ecosystem using the Python programming language."
 readme = "README.md"
 license = "Apache-2.0"

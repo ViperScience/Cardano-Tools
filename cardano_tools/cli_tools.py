@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from types import EllipsisType
 from typing import Any, Literal
 
 from . import utils
@@ -244,6 +245,10 @@ class NodeCLI:
         Era command group for era-based commands: ``"latest"`` (default) or an
         explicit era such as ``"conway"``. Legacy ``"--<era>-era"`` flags are
         accepted with a ``DeprecationWarning`` and mapped to ``"latest"``.
+    timeout : float or None, optional
+        Seconds before a cardano-cli call is aborted with :class:`NodeCLIError`
+        (default 60; None waits forever). The ``timeout`` attribute can be
+        changed between calls. ``leadership_schedule`` never times out.
     """
 
     def __init__(
@@ -256,8 +261,10 @@ class NodeCLI:
         check_version: bool = True,
         ttl_buffer: int = 1000,
         era: str = DEFAULT_ERA,
+        timeout: float | None = DEFAULT_TIMEOUT,
     ) -> None:
         self.logger = logger
+        self.timeout = timeout
         self.cli = str(binary_path)
         self.socket = str(socket_path)
         self.working_dir = Path(working_dir)
@@ -299,6 +306,8 @@ class NodeCLI:
             )
         except subprocess.TimeoutExpired as exc:
             raise NodeCLIError(argv, -1, f"Timed out after {timeout} s") from exc
+        except OSError as exc:  # e.g. the binary does not exist
+            raise NodeCLIError(argv, 127, f"Could not run {argv[0]}: {exc}") from exc
         result = CliResult(argv, proc.returncode, proc.stdout.strip(), proc.stderr.strip())
         self.logger.debug("rc=%s stderr=%r", result.returncode, result.stderr[:500])
         if check and proc.returncode != 0:
@@ -310,15 +319,18 @@ class NodeCLI:
         args: Sequence[str | os.PathLike[str]],
         *,
         check: bool = True,
-        timeout: float | None = DEFAULT_TIMEOUT,
+        timeout: float | EllipsisType | None = ...,
         input: str | None = None,
     ) -> CliResult:
         """Run ``cardano-cli *args``.
 
         Raises :class:`NodeCLIError` on a non-zero exit when ``check`` is true.
+        ``timeout`` defaults to ``self.timeout``.
         Anything passed as ``input`` (for example key material) goes to stdin
         only and is never logged.
         """
+        if timeout is ...:
+            timeout = self.timeout
         argv = [self.cli, *(str(a) for a in args)]
         return self._exec(argv, check=check, timeout=timeout, input=input)
 
@@ -345,7 +357,7 @@ class NodeCLI:
         )
         # The only place a command string is parsed: kept for external callers.
         argv = shlex.split(cmd)
-        result = self._exec(argv, check=True, timeout=DEFAULT_TIMEOUT, input=None)
+        result = self._exec(argv, check=True, timeout=self.timeout, input=None)
         return LegacyResult(result.stdout, result.stderr)
 
     def _era(self, *args: str | os.PathLike[str]) -> list[str | os.PathLike[str]]:

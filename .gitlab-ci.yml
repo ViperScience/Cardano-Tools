@@ -58,3 +58,20 @@ build:
     - /tmp/wheel-check/bin/python -c "import cardano_tools; print(cardano_tools.__version__)"
   artifacts:
     paths: [dist/]
+
+# Publishes the build artifacts to PyPI with trusted publishing (OIDC): no
+# token is stored in GitLab. One-time setup: add a GitLab trusted publisher on
+# PyPI for viperscience/cardano-tools, file .gitlab-ci.yml, environment "pypi";
+# and protect the v* tags (Settings > Repository > Protected tags).
+publish:
+  stage: publish
+  needs: [build]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+  environment: pypi
+  id_tokens:
+    PYPI_ID_TOKEN:
+      aud: pypi
+  script:
+    - test "v$(uv version --short)" = "$CI_COMMIT_TAG"  # tag must match the package version
+    - uv publish --trusted-publishing always dist/*

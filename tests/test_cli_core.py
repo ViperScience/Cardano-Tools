@@ -195,3 +195,28 @@ def test_no_module_mutates_os_environ():
         assert "os.environ[" not in text, src
         assert "os.putenv" not in text, src
         assert "os.environ.update" not in text, src
+
+
+def test_missing_binary_raises_node_cli_error(working_dir):
+    cli = NodeCLI("/nonexistent/cardano-cli", SOCKET, working_dir, check_version=False)
+    with pytest.raises(NodeCLIError) as exc_info:
+        cli.tip()
+    assert exc_info.value.returncode == 127
+
+
+def test_timeout_attribute_is_default_and_overridable(node, monkeypatch):
+    import subprocess
+
+    seen = []
+    real_run = subprocess.run
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["timeout"])
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    for _ in range(2):
+        with pytest.raises(NodeCLIError):  # no rule configured
+            node.tip()
+        node.timeout = 300
+    assert seen == [60.0, 300]
