@@ -374,3 +374,10 @@ def test_cli_create_wallet_rejects_unknown_restoration_mode(tmp_path):
     with pytest.raises(ValueError):
         WalletCLI(script).create_wallet("w", "abandon art", PASSPHRASE, restoration_mode="x")
     assert not log.exists()
+
+
+def test_create_wallet_restoration_mode(http):
+    http.create_wallet("w", ["word"] * 24, PASSPHRASE, restoration_mode="from_tip")
+    assert http.calls[0]["json"]["restoration_mode"] == "from_tip"
+    with pytest.raises(ValueError):
+        http.create_wallet("w", ["word"] * 24, PASSPHRASE, restoration_mode="tip")

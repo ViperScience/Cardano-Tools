@@ -48,6 +48,14 @@ test:
         coverage_format: cobertura
         path: reports/coverage.xml
 
+docs:
+  stage: test
+  script:
+    # Same build as Read the Docs: warnings (including broken references) fail.
+    - uv run --frozen --group docs sphinx-build -W --keep-going docs public
+  artifacts:
+    paths: [public/]
+
 build:
   stage: build
   script:

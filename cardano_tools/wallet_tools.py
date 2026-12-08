@@ -142,8 +142,15 @@ class WalletHTTP:
         passphrase: str,
         secondary_phrase: list[str] | None = None,
         address_pool_gap: int = 20,
+        restoration_mode: str | None = None,
     ) -> dict:
-        """Create or restore a wallet from a recovery phrase."""
+        """Create or restore a wallet from a recovery phrase.
+
+        ``restoration_mode`` is ``"from_genesis"`` (the server's default: full
+        history, slow) or ``"from_tip"`` (new wallet, no history).
+        """
+        if restoration_mode not in (None, "from_genesis", "from_tip"):
+            raise ValueError(f"Invalid restoration_mode: {restoration_mode!r}")
         body: dict[str, Any] = {
             "name": name,
             "mnemonic_sentence": recovery_phrase,
@@ -152,6 +159,8 @@ class WalletHTTP:
         }
         if secondary_phrase:
             body["mnemonic_second_factor"] = secondary_phrase
+        if restoration_mode is not None:
+            body["restoration_mode"] = restoration_mode
         return self._request("POST", "wallets", body=body)
 
     def create_wallet_from_key(self, name: str, xpub_key: str, address_pool_gap: int = 20) -> dict:
@@ -309,7 +318,10 @@ class WalletHTTP:
 
         Asks ``payment-fees`` with every ada amount set to zero (the wallet then
         assigns the minimum itself) and returns ``minimum_coins`` in payment order.
-        The values come from the current protocol parameters, so they are exact.
+        The values come from the current protocol parameters. They can be a
+        little above the ledger's exact minimum (the wallet assumes the largest
+        encoding of the ADA amount: measured +4 x ``coinsPerUTxOByte`` on
+        preview), never below it.
         """
         zeroed = []
         for payment in payments:
@@ -593,7 +605,8 @@ class WalletCLI:
                 child.expect(prompt)
                 child.sendline(answer)
             step = "confirmation"
-            child.expect("Ok.")
+            # The server answers after restoring starts; "from-tip" waits for a block.
+            child.expect("Ok.", timeout=self.timeout)
         except (pexpect.EOF, pexpect.TIMEOUT) as exc:
             raise WalletError(
                 f"Creating wallet {name!r} failed at the {step} prompt ({type(exc).__name__})."

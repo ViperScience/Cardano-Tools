@@ -14,9 +14,15 @@ Captured by hand (not by the script):
 - `leadership_schedule_next_not_ready`: `--next` at epoch 319, slot-in-epoch
   33727, before the next epoch is within the forecast horizon.
 
+- `query_utxo_multiasset`: preview, after `tests/integration/test_tokens.py`
+  minted 3 `CTTEST` tokens (`CT_CAPTURE_FIXTURES=1`); one UTxO holds a native
+  asset with ADA, the others ADA only.
+- `transaction_calculate_min_required_utxo_ada`: offline, with the preprod
+  protocol parameters fixture.
+
 **Synthetic** (not CLI output):
 
 - `query_utxo_synthetic`: a multi-asset UTxO set in the shape of
-  `query utxo --output-json`. Replace with a real capture
-  (`CT_TEST_PAYMENT_ADDR=... scripts/capture-fixtures.sh`, which writes
-  `query_utxo`) once a funded preprod address with native assets is available.
+  `query utxo --output-json`, with several assets, a nameless token and small
+  ADA-only UTxOs, for the coin-selection tests. Parsing is also tested against
+  the real `query_utxo_multiasset`.

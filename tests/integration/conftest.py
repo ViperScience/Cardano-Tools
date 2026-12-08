@@ -92,3 +92,76 @@ def cncli_node() -> tuple[str, int]:
 @pytest.fixture(scope="session")
 def socket_path() -> str:
     return env("CT_NODE_SOCKET")
+
+
+# ---- transactions and the wallet server ---------------------------------------------
+def wait_for_utxo(cli, addr: str, txid: str, timeout: float = 600) -> list[dict]:
+    """Wait until a transaction's outputs at ``addr`` are on chain; return them."""
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = [u for u in cli.get_utxos(addr) if u["TxHash"] == txid]
+        if found:
+            return found
+        time.sleep(5)
+    pytest.fail(f"transaction {txid} did not reach {addr} within {timeout} s")
+
+
+@pytest.fixture(scope="session")
+def wallet_http():
+    from cardano_tools import WalletHTTP
+
+    return WalletHTTP(env("CT_WALLET_URL"), int(env("CT_WALLET_PORT")), timeout=120)
+
+
+@pytest.fixture(scope="session")
+def wallet_passphrase() -> str:
+    return env("CT_WALLET_PASSPHRASE")
+
+
+@pytest.fixture(scope="session")
+def test_wallet(wallet_http, wallet_passphrase) -> dict:
+    """The public test wallet 1 (get or restore from the tip); returns its JSON."""
+    import time
+
+    phrase = env("CT_WALLET_PHRASE_1").split()
+    wallet = wallet_http.get_wallet_by_name("cardano-tools test 1")
+    if not wallet:
+        wallet = wallet_http.create_wallet(
+            "cardano-tools test 1", phrase, wallet_passphrase, restoration_mode="from_tip"
+        )
+    for _ in range(60):
+        wallet = wallet_http.get_wallet(wallet["id"])
+        if wallet["state"]["status"] == "ready":
+            return wallet
+        time.sleep(5)
+    pytest.fail(f"test wallet not ready: {wallet['state']}")
+
+
+@pytest.fixture(scope="session")
+def funded_wallet(cli, wallet_http, test_wallet, allow_tx, payment_addr, payment_skey) -> dict:
+    """Test wallet 1 with at least 20 ADA, topped up from CT_TEST_PAYMENT_ADDR if needed."""
+    import time
+
+    wid = test_wallet["id"]
+    lovelace, _ = wallet_http.get_balance(wid)
+    if lovelace["quantity"] < 20_000_000:
+        address = wallet_http.get_addresses(wid)[0]
+        cli.send_payment(50, address, payment_addr, payment_skey)
+        for _ in range(120):
+            lovelace, _ = wallet_http.get_balance(wid)
+            if lovelace["quantity"] >= 20_000_000:
+                break
+            time.sleep(5)
+        else:
+            pytest.fail("the funding transaction never reached the test wallet")
+    return wallet_http.get_wallet(wid)
+
+
+def assert_wallet_minimum(cli, wallet_minimum: int, exact: int) -> None:
+    """The wallet's minimum ADA is a safe upper bound of the ledger's exact one:
+    never below, and at most 8 bytes x coinsPerUTxOByte above (the wallet sizes
+    the ADA amount at its largest encoding; measured +4 bytes on preview)."""
+    per_byte = int(cli.get_protocol_parameters()["utxoCostPerByte"])
+    assert exact <= wallet_minimum <= exact + 8 * per_byte, (wallet_minimum, exact)

@@ -13,6 +13,11 @@
 #   CT_CNCLI, CT_CNCLI_DB, CT_BYRON_GENESIS   cncli binary, its database, Byron genesis
 #   CT_CNCLI_HOST, CT_CNCLI_PORT              node-to-node endpoint cncli syncs from
 #   CT_VRF_VKEY_HASH       VRF key hash (with the .vkey next to CT_VRF_SKEY) for sign/verify
+#   CT_WALLET_URL, CT_WALLET_PORT, CT_CARDANO_WALLET   cardano-wallet server and binary
+#   CT_WALLET_PHRASE_1/2, CT_WALLET_PASSPHRASE         the public test wallets
+#   CT_CAPTURE_FIXTURES    1 = write real captures from the token test
+#
+# This suite is the release gate: run it in full before tagging a release.
 #   CT_PYTHON              Python version to run with (default 3.13)
 #
 # Variables can also be put in a .env file at the repository root (gitignored;

@@ -148,3 +148,7 @@ reports/
 
 # Local reference material (e.g. upstream source checkouts)
 .context/
+
+# Sphinx build output
+docs/_build/
+public/

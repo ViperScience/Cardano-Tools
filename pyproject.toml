@@ -26,6 +26,7 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://gitlab.com/viperscience/cardano-tools"
+Documentation = "https://cardano-tools.readthedocs.io"
 Repository = "https://gitlab.com/viperscience/cardano-tools"
 Issues = "https://gitlab.com/viperscience/cardano-tools/-/issues"
 Changelog = "https://gitlab.com/viperscience/cardano-tools/-/blob/main/CHANGELOG.md"
@@ -35,6 +36,12 @@ dev = [
     "pytest>=8",
     "pytest-cov>=5",
     "ruff>=0.8",
+]
+docs = [
+    "furo>=2024.8",
+    "myst-parser>=4",
+    "sphinx>=8",
+    "sphinx-copybutton>=0.5",
 ]
 
 [build-system]

@@ -745,3 +745,19 @@ def test_fee_drafts_are_never_smaller_than_the_final_tx(node, chain, build):
     )
     build(node)
     _check_drafts_not_smaller(chain)
+
+
+def test_get_utxos_real_multiasset_capture(node, fake_cli):
+    """Real capture (preview) after minting 3 CTTEST tokens."""
+    fake_cli.on("query", "utxo", fixture="query_utxo_multiasset")
+    raw = json.loads(fixture_text("query_utxo_multiasset"))
+    utxos = node.get_utxos(ADDR)
+    assert len(utxos) == len(raw)
+    (with_token,) = [u for u in utxos if len(u) > 3]
+    ((asset, qty),) = [(k, v) for k, v in with_token.items() if "." in k]
+    policy, name_hex = asset.split(".")
+    assert bytes.fromhex(name_hex) == b"CTTEST" and qty == 3 and len(policy) == 56
+    assert all(isinstance(u["Lovelace"], int) and isinstance(u["TxIx"], int) for u in utxos)
+    assert sum(u["Lovelace"] for u in utxos) == sum(v["value"]["lovelace"] for v in raw.values())
+    assert len(node.get_utxos(ADDR, filter="Lovelace")) == len(raw) - 1
+    assert node.get_utxos(ADDR, filter=asset) == [with_token]

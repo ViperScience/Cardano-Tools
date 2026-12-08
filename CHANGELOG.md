@@ -104,6 +104,16 @@ argument), secrets possibly logged by `WalletCLI.create_wallet`.
 
 ### Tooling
 
+- **Documentation site** (`docs/`, Sphinx + MyST, published on Read the Docs):
+  getting started, compatibility, 2.x upgrade guide, guides for every
+  component, API reference, contributing/testing/releasing. The README is now
+  a short entry point; its examples moved to the guides and were corrected for
+  the 3.0 API. CI builds the docs with warnings (and broken references) as
+  errors.
+- **Release gate**: the integration suite (`scripts/integration-test.sh`) runs
+  locally on a testnet before every release; it now covers a native-token
+  round trip (mint, send, via the wallet, burn), `WalletHTTP` and `WalletCLI`
+  against a real cardano-wallet, and cncli.
 - uv (`uv sync`, `uv run pytest`, `uv build`), ruff (lint, format, imports).
 - CI: lint → unit tests on Python 3.10–3.13 with a fake cardano-cli → build →
   publish on `v*` tags. No live-node jobs.

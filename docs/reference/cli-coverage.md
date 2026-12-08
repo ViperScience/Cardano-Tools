@@ -79,7 +79,10 @@ cardano-wallet is still maintained (latest release `v2026-10-07`), so the module
 was updated rather than deprecated. Endpoints were checked against that
 release's `specifications/api/swagger.yaml`. All methods now raise
 `WalletError` on failure instead of returning `{}`/`[]`/`False`, and use a
-request timeout. No wallet server is available for integration tests.
+request timeout. `tests/integration/test_wallet.py` and `test_tokens.py` run
+them against a cardano-wallet v2026-10-07 server and binary on preview
+(network, lookups, errors, minimum coins, fees, payments, batches, tokens,
+vote and stake delegation, interactive wallet creation).
 
 ### `WalletHTTP`
 
@@ -101,7 +104,7 @@ request timeout. No wallet server is available for integration tests.
 | `estimate_tx_fee` | `POST .../payment-fees` | updated | `test_endpoints` |
 | `send_lovelace` / `send_ada` | `POST .../transactions` | updated: `send_ada` sends integer lovelace | `test_send_ada_converts_*`, `test_http_error_raises_*` |
 | `send_tokens` / `send_batch_tx` | `POST .../payment-fees`, `POST .../transactions` | updated: minimum ada from the wallet's `minimum_coins` (was a hard-coded Alonzo constant); batch no longer mutates the caller's payments | `test_send_tokens_*`, `test_send_batch_*` |
-| `minimum_coins` | `POST /v2/wallets/{id}/payment-fees` | new: per-output minimum lovelace computed by the wallet | `test_minimum_coins` |
+| `minimum_coins` | `POST /v2/wallets/{id}/payment-fees` | new: per-output minimum lovelace computed by the wallet; a safe upper bound (+4 x `coinsPerUTxOByte` over the exact minimum on preview) | `test_minimum_coins` |
 | `join_drep` | `PUT /v2/dreps/{drep}/wallets/{id}` | new: vote delegation (required for reward withdrawals since Conway) | `test_join_drep*` |
 | `construct_transaction` / `sign_transaction` / `decode_transaction` / `submit_transaction` | `POST .../transactions-{construct,sign,decode,submit}` | updated | `test_endpoints` |
 | `create_migration_plan` / `migrate_wallet` | `POST .../migrations[/plan]` | updated | `test_endpoints` |
@@ -113,8 +116,9 @@ request timeout. No wallet server is available for integration tests.
 
 ### `WalletCLI`
 
-CLI flags could not be checked against a binary (none installed); they follow
-the cardano-wallet CLI documentation.
+Checked against the v2026-10-07 CLI source and run against the v2026-10-07
+binary (`test_wallet.py::test_cli_*`), including the interactive
+`create_wallet`.
 
 | Method | cardano-wallet command | Status | Unit test |
 |---|---|---|---|
