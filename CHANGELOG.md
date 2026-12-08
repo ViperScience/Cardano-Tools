@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.0.0 — unreleased
+## 3.0.0 — 2026-12-07
 
 Tested against **cardano-node 11.1.3** and **cardano-cli 11.2.3.0** (the CLI
 shipped with that node release); see "Tested versions" below.
@@ -128,8 +128,13 @@ argument), secrets possibly logged by `WalletCLI.create_wallet`.
 | cardano-node | 11.1.3 |
 | cardano-cli | 11.2.3.0 |
 | cncli | 6.8.3 |
-| Network | preprod (`--testnet-magic 1`) |
+| Network | preview (`--testnet-magic 2`), preprod (`--testnet-magic 1`) |
+| cardano-wallet | v2026-10-07 |
 | Python | 3.10, 3.11, 3.12, 3.13 |
+
+Release gate (2026-12-07, preview, `scripts/integration-test.sh`, transactions
+enabled): 39 passed, 1 skipped (fixture capture), 2 expected failures (cncli
+`pool-stake` against node 11; next-epoch schedule not available yet mid-epoch).
 
 The original plan named cardano-node 11.3.1, which does not exist upstream; 11.1.3
 is the latest stable release as of 2026-12-07.

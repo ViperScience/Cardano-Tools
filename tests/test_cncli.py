@@ -655,7 +655,36 @@ def test_block_byron_is_not_parsed():
     assert block.era == 1 and block.slot is None and block.hash is None
 
 
+# Real capture: preview, epoch 1504 ("prev" ledger set), a small pool with no
+# assigned slots. Stake values came from cardano-cli query stake-snapshot (go).
+REAL_POOL_HEX = "5ee16c01ff8b53dd44b3fc590205decb463f5edd2c73b62aa3b44fe3"
+REAL_NONCE = "08025012054f9b64c3a7bce8737aa918e026caac6ebe96181c90aa6ded66726f"
+
+
+def test_leaderlog_real_capture(cncli, fake_cncli):
+    fake_cncli.on("leaderlog", fixture="leaderlog")
+    log = cncli.leaderlog(REAL_POOL_HEX, 20_553_681_077, 1_827_648_890_041_489, "prev",
+                          vrf_skey_file="vrf.skey")  # fmt: skip
+    assert log.epoch == 1504
+    assert log.epoch_nonce == REAL_NONCE
+    assert log.consensus == "cpraos"
+    assert log.pool_id == REAL_POOL_HEX
+    assert log.active_stake == 20_553_681_077
+    assert log.total_active_stake == 1_827_648_890_041_489
+    assert log.sigma == pytest.approx(20_553_681_077 / 1_827_648_890_041_489)
+    assert log.epoch_slots == 0
+    assert log.assigned_slots == []
+    assert log.epoch_slots_ideal == pytest.approx(0.05)
+
+
+def test_nonce_real_capture(cncli, fake_cncli):
+    fake_cncli.on("nonce", fixture="nonce")
+    assert cncli.nonce("prev") == REAL_NONCE
+    assert arg(fake_cncli.argvs()[0], "--ledger-set") == "prev"
+
+
 def test_leaderlog_parsing_fields_are_typed():
+    # Synthetic: the real capture above has no assigned slots.
     data = {
         "status": "ok",
         "epoch": 5,
