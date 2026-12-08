@@ -32,12 +32,14 @@ it.
 ## Metadata
 
 ```python
-metadata_hash = cli.create_metadata_file({
-    "name": "My Pool",
-    "description": "...",
-    "ticker": "POOL",
-    "homepage": "https://example.com",
-})
+metadata_hash = cli.create_metadata_file(
+    {
+        "name": "My Pool",
+        "description": "...",
+        "ticker": "POOL",
+        "homepage": "https://example.com",
+    }
+)
 ```
 
 Writes `POOL_metadata.json` and returns its hash. Host the file at a public URL
@@ -55,9 +57,9 @@ relays = [
 
 txid = cli.register_stake_pool(
     "POOL",
-    pool_pledge=500_000_000_000,     # lovelace
+    pool_pledge=500_000_000_000,  # lovelace
     pool_cost=170_000_000,
-    pool_margin=1.0,                 # percent
+    pool_margin=1.0,  # percent
     pool_cold_vkey="POOL_cold.vkey",
     pool_cold_skey="POOL_cold.skey",
     pool_vrf_key="POOL_vrf.vkey",
@@ -95,16 +97,20 @@ signer, then assemble and submit:
 
 ```python
 cert = cli.generate_stake_pool_cert(
-    "POOL", 500_000_000_000, 170_000_000, 1.0,
-    "POOL_cold.vkey", "POOL_vrf.vkey", "owner_stake.vkey", ["owner_stake.vkey"],
+    "POOL",
+    500_000_000_000,
+    170_000_000,
+    1.0,
+    "POOL_cold.vkey",
+    "POOL_vrf.vkey",
+    "owner_stake.vkey",
+    ["owner_stake.vkey"],
     pool_relays=relays,
     pool_metadata_url="https://example.com/POOL_metadata.json",
     pool_metadata_hash=metadata_hash,
 )
 pool_deposit = int(cli.get_protocol_parameters()["stakePoolDeposit"])
-raw = cli.build_raw_transaction(
-    payment_addr, witness_count=3, certs=[cert], deposits=pool_deposit
-)
+raw = cli.build_raw_transaction(payment_addr, witness_count=3, certs=[cert], deposits=pool_deposit)
 
 # payment, cold key and owner witnesses, created on their own devices:
 signed = cli.witness_transaction(raw, ["payment.witness", "cold.witness", "owner.witness"])
@@ -115,10 +121,12 @@ txid = cli.submit_transaction(signed)
 
 ```python
 txid = cli.retire_stake_pool(
-    2,                       # retire at the end of current epoch + 2
-    None,                    # genesis_file is no longer used
-    "POOL_cold.vkey", "POOL_cold.skey",
-    "payment.skey", payment_addr,
+    2,  # retire at the end of current epoch + 2
+    None,  # genesis_file is no longer used
+    "POOL_cold.vkey",
+    "POOL_cold.skey",
+    "payment.skey",
+    payment_addr,
 )
 ```
 

@@ -13,11 +13,11 @@ from cardano_tools import LeadershipScheduleNotReady
 
 slots = cli.leadership_schedule(
     "shelley-genesis.json",
-    "pool1...",            # bech32 or 56-char hex; validated before running
-    "current",             # or "next"
+    "pool1...",  # bech32 or 56-char hex; validated before running
+    "current",  # or "next"
     vrf_skey_file="vrf.skey",
 )
-for s in slots:            # sorted LeaderSlot(slot, time); time is UTC
+for s in slots:  # sorted LeaderSlot(slot, time); time is UTC
     print(s.slot, s.time.isoformat())
 ```
 
@@ -56,11 +56,11 @@ cncli = Cncli(
 log = cncli.leaderlog(
     "pool1...",
     ledger_set="next",
-    socket_path="/run/cardano/node.socket",   # stake via `cncli pool-stake`
+    socket_path="/run/cardano/node.socket",  # stake via `cncli pool-stake`
     vrf_skey_file="vrf.skey",
 )
 log.epoch, log.sigma, log.epoch_slots, log.epoch_slots_ideal, log.max_performance
-for s in log.assigned_slots:   # AssignedSlot(no, slot, slot_in_epoch, time)
+for s in log.assigned_slots:  # AssignedSlot(no, slot, slot_in_epoch, time)
     print(s.slot, s.time.isoformat())
 ```
 

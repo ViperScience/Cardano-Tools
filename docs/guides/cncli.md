@@ -10,10 +10,10 @@ from cardano_tools import Cncli
 
 cncli = Cncli(
     "/usr/local/bin/cncli",
-    "/var/lib/cncli/cncli.db",        # cncli's database (SQLite by default)
+    "/var/lib/cncli/cncli.db",  # cncli's database (SQLite by default)
     "byron-genesis.json",
     "shelley-genesis.json",
-    network="--testnet-magic 1",      # same notation as NodeCLI
+    network="--testnet-magic 1",  # same notation as NodeCLI
     # shelley_transition_epoch=None, use_redb=False, timeout=60, check_version=True
 )
 ```
@@ -33,8 +33,8 @@ proc = cncli.start_sync("127.0.0.1", 3001, log_file="cncli-sync.log")
 proc.terminate()
 proc.wait()
 
-cncli.status()       # raises CncliDbNotSynced while behind
-cncli.is_synced()    # True / False
+cncli.status()  # raises CncliDbNotSynced while behind
+cncli.is_synced()  # True / False
 ```
 
 The Shelley genesis hash cncli needs is computed from the genesis file. Run one
@@ -53,13 +53,15 @@ See [Leader schedules](leadership.md#with-cncli). In short:
 
 ```python
 log = cncli.leaderlog(
-    "pool1...", ledger_set="next",
-    socket_path="/run/cardano/node.socket", vrf_skey_file="vrf.skey",
+    "pool1...",
+    ledger_set="next",
+    socket_path="/run/cardano/node.socket",
+    vrf_skey_file="vrf.skey",
 )
 ```
 
 ```python
-cncli.nonce("next")      # epoch nonce (hex) for a ledger set
+cncli.nonce("next")  # epoch nonce (hex) for a ledger set
 cncli.nonce(epoch=1500)
 ```
 
@@ -67,9 +69,9 @@ cncli.nonce(epoch=1500)
 
 ```python
 stakes = cncli.pool_stake("/run/cardano/node.socket", "set")  # "mark", "set" or "go"
-stakes.total                 # total active stake (lovelace)
+stakes.total  # total active stake (lovelace)
 stakes.stake_of("pool1...")  # this pool's stake; 0 if none
-stakes.pools                 # {pool_id_hex: stake}
+stakes.pools  # {pool_id_hex: stake}
 
 pool_stake, active_stake = cncli.leaderlog_stake(socket, "pool1...", "next")
 ```
@@ -85,13 +87,13 @@ problem and is not fixed upstream yet.
 result = cncli.ping("relay1.example.com", 3001)
 result.network_protocol_version, result.handshake_ms, result.duration_ms
 
-block = cncli.validate("a02a1425")   # full or partial block hash, from the database
+block = cncli.validate("a02a1425")  # full or partial block hash, from the database
 block.block_number, block.slot, block.hash, block.prev_hash, block.orphaned
 
 # The block that FOLLOWS a point (slot, hash), fetched from a node:
 nxt = cncli.dump_block(block.slot, block.hash, "127.0.0.1", 3001)
 nxt.era, nxt.block_number, nxt.slot, nxt.prev_hash, nxt.hash
-nxt.cbor          # raw block bytes (nxt.cbor_hex as hex)
+nxt.cbor  # raw block bytes (nxt.cbor_hex as hex)
 ```
 
 `dump_block` parses the header of Shelley-era and later blocks (block number,
@@ -108,7 +110,7 @@ nonce = cncli.challenge("pooltool.io")
 signature = cncli.sign("pooltool.io", nonce, vrf_skey_file="vrf.skey")
 cncli.verify("pooltool.io", nonce, signature, "vrf.vkey", vrf_vkey_hash)  # True/False
 
-cncli.sendslots("pooltool.json")            # assigned-slot counts (API key in config)
+cncli.sendslots("pooltool.json")  # assigned-slot counts (API key in config)
 proc = cncli.start_sendtip("pooltool.json", "/usr/local/bin/cardano-node")
 ```
 

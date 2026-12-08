@@ -42,11 +42,11 @@ cold keys on another machine:
 ```python
 raw = cli.build_raw_transaction(
     payment_addr,
-    witness_count=3,                 # all signatures the tx will carry
+    witness_count=3,  # all signatures the tx will carry
     receive_addrs=[addr_a, addr_b],
-    payments=[5_000_000, 2_000_000], # lovelace
-    certs=["pool.cert"],             # optional certificates
-    deposits=0,                      # lovelace taken for deposits
+    payments=[5_000_000, 2_000_000],  # lovelace
+    certs=["pool.cert"],  # optional certificates
+    deposits=0,  # lovelace taken for deposits
 )
 
 # Sign with local keys...

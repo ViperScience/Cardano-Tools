@@ -14,11 +14,11 @@ node = CardanoNode(
     config="config.json",
     port=3001,
     # host_addr="0.0.0.0",
-    show_output=True,          # print the node's output (default: discarded)
+    show_output=True,  # print the node's output (default: discarded)
 )
-node.start()                   # relay mode
+node.start()  # relay mode
 ...
-exit_code = node.stop()        # SIGINT, then waits for the process to exit
+exit_code = node.stop()  # SIGINT, then waits for the process to exit
 ```
 
 `stop()` sends `SIGINT`, which lets the node close its database cleanly so the

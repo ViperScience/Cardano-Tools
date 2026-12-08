@@ -10,8 +10,8 @@ from cardano_tools import NodeCLI
 cli = NodeCLI(
     "/usr/local/bin/cardano-cli",
     "/run/cardano/node.socket",
-    "/var/lib/cardano-tools",       # where generated files go
-    network="--testnet-magic 1",    # default "--mainnet"; a list also works
+    "/var/lib/cardano-tools",  # where generated files go
+    network="--testnet-magic 1",  # default "--mainnet"; a list also works
     # check_version=True, ttl_buffer=1000, era="latest", timeout=60
 )
 ```
@@ -26,15 +26,15 @@ nodes or networks) and threads can be used at once. Commands time out after
 ```python
 tip = cli.tip()
 tip.epoch, tip.slot, tip.block, tip.hash, tip.era
-tip.sync_progress        # float, 0-100
-tip.slot_in_epoch        # may be None while syncing
+tip.sync_progress  # float, 0-100
+tip.slot_in_epoch  # may be None while syncing
 tip.slots_to_epoch_end
 
-cli.get_epoch()          # shortcuts for single tip fields
+cli.get_epoch()  # shortcuts for single tip fields
 cli.get_slot()
-cli.get_era()            # "Conway"
+cli.get_era()  # "Conway"
 
-params = cli.get_protocol_parameters()          # dict, cached
+params = cli.get_protocol_parameters()  # dict, cached
 params = cli.get_protocol_parameters(refresh=True)
 cli.save_protocol_parameters("pparams.json")
 ```
@@ -45,7 +45,7 @@ cli.save_protocol_parameters("pparams.json")
 lovelace = cli.query_balance(addr)
 
 for utxo in cli.get_utxos(addr):
-    utxo["TxHash"], utxo["TxIx"], utxo["Lovelace"]   # str, int, int
+    utxo["TxHash"], utxo["TxIx"], utxo["Lovelace"]  # str, int, int
     # one "<policy_id>.<asset_name_hex>" key per native asset, with an int quantity
 
 ada_only = cli.get_utxos(addr, filter="Lovelace")
@@ -72,10 +72,10 @@ material itself.
 
 ```python
 # Exact, computed by cardano-cli for this output:
-cli.calc_min_utxo(addr)                                    # ADA only
-cli.calc_min_utxo(addr, {f"{policy_id}.{name_hex}": 1})    # with assets
+cli.calc_min_utxo(addr)  # ADA only
+cli.calc_min_utxo(addr, {f"{policy_id}.{name_hex}": 1})  # with assets
 
-cli.get_min_utxo()   # offline estimate for an ADA-only output; errs high
+cli.get_min_utxo()  # offline estimate for an ADA-only output; errs high
 ```
 
 The transaction builders use `calc_min_utxo`.
@@ -83,17 +83,17 @@ The transaction builders use `calc_min_utxo`.
 ## Mempool
 
 ```python
-cli.get_mempool_info()          # dict: capacity, size, number of txs
-cli.get_mempool_next_tx()       # dict
-cli.tx_in_mempool(txid)         # bool
+cli.get_mempool_info()  # dict: capacity, size, number of txs
+cli.get_mempool_next_tx()  # dict
+cli.tx_in_mempool(txid)  # bool
 ```
 
 ## Stake
 
 ```python
-cli.get_rewards_balance(stake_addr)         # lovelace
-cli.get_stake_pool_id("cold.vkey")          # pool1...
-snapshot = cli.stake_snapshot("pool1...")   # mark/set/go stake (see Leader schedules)
+cli.get_rewards_balance(stake_addr)  # lovelace
+cli.get_stake_pool_id("cold.vkey")  # pool1...
+snapshot = cli.stake_snapshot("pool1...")  # mark/set/go stake (see Leader schedules)
 ```
 
 ## Time conversions

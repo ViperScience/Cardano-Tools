@@ -25,13 +25,13 @@ wallet_api.get_network_info()["sync_progress"]
 ```python
 wallet = wallet_api.create_wallet(
     "My Wallet",
-    recovery_phrase.split(),          # 15-24 words
-    passphrase,                       # spending passphrase, 10+ characters
-    restoration_mode="from_tip",      # new wallet; "from_genesis" (default) restores history
+    recovery_phrase.split(),  # 15-24 words
+    passphrase,  # spending passphrase, 10+ characters
+    restoration_mode="from_tip",  # new wallet; "from_genesis" (default) restores history
 )
 wid = wallet["id"]
 
-wallet = wallet_api.get_wallet_by_name("My Wallet")   # {} if not found
+wallet = wallet_api.get_wallet_by_name("My Wallet")  # {} if not found
 ```
 
 Restoring from genesis can take hours; use `from_tip` for a wallet that has
@@ -40,7 +40,7 @@ never been used.
 ### Balance and addresses
 
 ```python
-lovelace, assets = wallet_api.get_balance(wid)   # ({"quantity": ..., "unit": "lovelace"}, [...])
+lovelace, assets = wallet_api.get_balance(wid)  # ({"quantity": ..., "unit": "lovelace"}, [...])
 addresses = wallet_api.get_addresses(wid)
 ```
 
@@ -53,7 +53,7 @@ passphrase = os.environ["WALLET_PASSPHRASE"]
 
 tx = wallet_api.send_ada(wid, rx_address, 10.5, passphrase, wait=True)
 tx = wallet_api.send_lovelace(wid, rx_address, 2_000_000, passphrase)
-wallet_api.confirm_tx(wid, tx["id"])        # True when in the ledger
+wallet_api.confirm_tx(wid, tx["id"])  # True when in the ledger
 
 wallet_api.estimate_tx_fee(wid, rx_address, 2_000_000)
 ```
@@ -66,10 +66,14 @@ wallet_api.estimate_tx_fee(wid, rx_address, 2_000_000)
 asset = {"policy_id": policy_id, "asset_name": name_hex, "quantity": 1}
 tx = wallet_api.send_tokens(wid, rx_address, [asset], passphrase, wait=True)
 
-tx = wallet_api.send_batch_tx(wid, [
-    {"address": addr_a, "amount": {"quantity": 2_000_000, "unit": "lovelace"}},
-    {"address": addr_b, "amount": {"quantity": 0, "unit": "lovelace"}, "assets": [asset]},
-], passphrase)
+tx = wallet_api.send_batch_tx(
+    wid,
+    [
+        {"address": addr_a, "amount": {"quantity": 2_000_000, "unit": "lovelace"}},
+        {"address": addr_b, "amount": {"quantity": 0, "unit": "lovelace"}, "assets": [asset]},
+    ],
+    passphrase,
+)
 ```
 
 ADA amounts below an output's minimum are raised to it. The minimum comes from
@@ -82,7 +86,7 @@ because the wallet sizes the ADA amount at its largest encoding), never below.
 ### Staking and governance
 
 ```python
-wallet_api.join_drep(wid, passphrase, "abstain")    # or "no_confidence", or drep1...
+wallet_api.join_drep(wid, passphrase, "abstain")  # or "no_confidence", or drep1...
 wallet_api.join_stake_pool(wid, passphrase, pool_id)
 wallet_api.quit_staking(wid, passphrase)
 ```
@@ -99,7 +103,7 @@ wallet_cli = WalletCLI("/usr/local/bin/cardano-wallet", port=8090)
 
 wallet_cli.get_all_wallets()
 wallet = wallet_cli.get_wallet_by_name("My Wallet")
-wallet_cli.get_balance(wallet["id"])        # ADA, float
+wallet_cli.get_balance(wallet["id"])  # ADA, float
 
 phrase = wallet_cli.recovery_phrase_generate(24)
 wallet_cli.create_wallet("New Wallet", phrase, passphrase, restoration_mode="from-tip")
