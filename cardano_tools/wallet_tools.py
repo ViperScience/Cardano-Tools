@@ -6,6 +6,7 @@ passphrases or mnemonics) are never logged or included in error messages.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -17,15 +18,13 @@ from typing import Any
 import pexpect
 import requests
 
-from .utils import minimum_utxo
-
 PathLike = str | os.PathLike[str]
 
 #: Default timeout (seconds) for HTTP requests to the wallet server.
 DEFAULT_HTTP_TIMEOUT = 30.0
-# Alonzo-era per-word cost (coinsPerUTxOByte * 8 on mainnet); used only to
-# pre-fill a minimum ADA amount for token payments.
-_UTXO_COST_PER_WORD = 34482
+#: Values accepted by :meth:`WalletHTTP.join_drep` besides DRep IDs.
+DREP_DEFAULT_VOTES = ("abstain", "no_confidence")
+_DREP_PREFIXES = ("drep1", "drep_vkh1", "drep_script1")
 
 
 class WalletError(Exception):
@@ -305,12 +304,24 @@ class WalletHTTP:
         lovelace = round(quantity_ada * 1_000_000)
         return self.send_lovelace(wallet_id, rx_address, lovelace, passphrase, wait)
 
-    @staticmethod
-    def _min_lovelace(assets: Sequence[dict]) -> int:
-        return minimum_utxo(
-            {"utxoCostPerWord": _UTXO_COST_PER_WORD},
-            [f"{a.get('policy_id')}.{a.get('asset_name')}" for a in assets],
+    def minimum_coins(self, wallet_id: str, payments: Sequence[dict]) -> list[int]:
+        """Minimum lovelace for each payment output, as computed by the wallet.
+
+        Asks ``payment-fees`` with every ada amount set to zero (the wallet then
+        assigns the minimum itself) and returns ``minimum_coins`` in payment order.
+        The values come from the current protocol parameters, so they are exact.
+        """
+        zeroed = []
+        for payment in payments:
+            payment = copy.deepcopy(payment)
+            payment["amount"] = {"quantity": 0, "unit": "lovelace"}
+            zeroed.append(payment)
+        fees = self._request(
+            "POST",
+            f"wallets/{wallet_id}/payment-fees",
+            body={"payments": zeroed, "withdrawal": "self"},
         )
+        return [int(c["quantity"]) for c in fees["minimum_coins"]]
 
     def send_tokens(
         self,
@@ -324,27 +335,23 @@ class WalletHTTP:
         """Send native tokens to ``rx_address``.
 
         ``assets`` is a list of ``{"policy_id": str, "asset_name": str (hex),
-        "quantity": int}``. ``lovelace_amount`` is raised to an estimated
-        minimum if it is lower.
+        "quantity": int}``. ``lovelace_amount`` is raised to the minimum the
+        wallet requires for the output (see :meth:`minimum_coins`) if it is lower.
         """
-        lovelace_amount = max(int(lovelace_amount), self._min_lovelace(assets))
+        payment = {
+            "address": rx_address,
+            "amount": {"quantity": int(lovelace_amount), "unit": "lovelace"},
+            "assets": assets,
+        }
+        lovelace_amount = max(int(lovelace_amount), self.minimum_coins(wallet_id, [payment])[0])
+        payment["amount"]["quantity"] = lovelace_amount
         self.logger.info(
             "Sending %d unique tokens and %s lovelace to %s",
             len(assets),
             f"{lovelace_amount:,}",
             rx_address,
         )
-        body = {
-            "passphrase": passphrase,
-            "payments": [
-                {
-                    "address": rx_address,
-                    "amount": {"quantity": lovelace_amount, "unit": "lovelace"},
-                    "assets": assets,
-                }
-            ],
-            "withdrawal": "self",
-        }
+        body = {"passphrase": passphrase, "payments": [payment], "withdrawal": "self"}
         return self._post_payment(wallet_id, body, wait)
 
     def send_batch_tx(
@@ -357,16 +364,13 @@ class WalletHTTP:
         """Send several payments in one transaction.
 
         Each payment is ``{"address": str, "amount": {"quantity": int, "unit":
-        "lovelace"}, "assets": [...]}`` (``assets`` optional). Amounts below an
-        estimated minimum are raised; the caller's list is not modified.
+        "lovelace"}, "assets": [...]}`` (``assets`` optional). Amounts below the
+        wallet's minimum for the output are raised; the caller's list is not modified.
         """
-        prepared = []
-        for payment in payments:
-            payment = json.loads(json.dumps(payment))  # deep copy
-            minimum = self._min_lovelace(payment.get("assets", []))
+        prepared = copy.deepcopy(list(payments))
+        for payment, minimum in zip(prepared, self.minimum_coins(wallet_id, prepared), strict=True):
             if payment["amount"]["quantity"] < minimum:
                 payment["amount"]["quantity"] = minimum
-            prepared.append(payment)
         self.logger.info("Sending batch of %d payments", len(prepared))
         body = {"passphrase": passphrase, "payments": prepared, "withdrawal": "self"}
         return self._post_payment(wallet_id, body, wait)
@@ -440,6 +444,20 @@ class WalletHTTP:
         """Delegate the wallet to a stake pool; return the transaction."""
         return self._request(
             "PUT", f"stake-pools/{pool_id}/wallets/{wallet_id}", body={"passphrase": passphrase}
+        )
+
+    def join_drep(self, wallet_id: str, passphrase: str, drep: str) -> dict:
+        """Delegate the wallet's voting power; return the transaction.
+
+        ``drep`` is a DRep ID (``drep1...``, ``drep_vkh1...``, ``drep_script1...``)
+        or ``"abstain"`` / ``"no_confidence"``. Since the Conway era a stake key
+        must delegate its vote before rewards can be withdrawn, so wallets that
+        never did this fail to send with ``"withdrawal": "self"``.
+        """
+        if drep not in DREP_DEFAULT_VOTES and not drep.startswith(_DREP_PREFIXES):
+            raise ValueError(f"Invalid DRep: {drep!r}")
+        return self._request(
+            "PUT", f"dreps/{drep}/wallets/{wallet_id}", body={"passphrase": passphrase}
         )
 
     def quit_staking(self, wallet_id: str, passphrase: str) -> dict:
@@ -546,15 +564,20 @@ class WalletCLI:
         passphrase: str,
         secondary_phrase: str = " ",
         address_pool_gap: int = 20,
+        restoration_mode: str = "from-genesis",
     ) -> None:
         """Create a wallet from a recovery phrase (answers the CLI's interactive prompts).
 
-        Raises WalletError if any prompt is not seen. The secrets are typed into
-        the child's terminal only and never logged or included in errors.
+        ``restoration_mode`` is ``"from-genesis"`` (restore the full history) or
+        ``"from-tip"`` (new wallet, no history). Raises WalletError if any prompt
+        is not seen. The secrets are typed into the child's terminal only and
+        never logged or included in errors.
         """
+        if restoration_mode not in ("from-genesis", "from-tip"):
+            raise ValueError(f"Invalid restoration_mode: {restoration_mode!r}")
         args = [
-            "wallet", "create", "from-recovery-phrase", "--port", str(self.port),
-            "--address-pool-gap", str(int(address_pool_gap)), name,
+            "wallet", "create", "from-recovery-phrase", restoration_mode,
+            "--port", str(self.port), "--address-pool-gap", str(int(address_pool_gap)), name,
         ]  # fmt: skip
         self.logger.debug("CMD: %s", [self.cli, *args])
         child = pexpect.spawn(self.cli, args, timeout=10, encoding="utf-8", echo=False)

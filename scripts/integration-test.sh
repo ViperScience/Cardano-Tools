@@ -12,10 +12,21 @@
 #   CT_ALLOW_TX            must be 1 to run tests that submit transactions
 #   CT_PYTHON              Python version to run with (default 3.13)
 #
+# Variables can also be put in a .env file at the repository root (gitignored;
+# see .env.example). Variables already set in the environment take precedence.
+#
 # Tests whose variables are unset are skipped with the reason; a partial run
 # still reports.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+if [[ -f .env ]]; then
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        name="${line%%=*}"
+        [[ -n "${!name:-}" ]] || eval "export $line"
+    done < .env
+fi
 
 : "${CT_CARDANO_CLI:?set CT_CARDANO_CLI to the cardano-cli binary}"
 : "${CT_NODE_SOCKET:?set CT_NODE_SOCKET to the node socket}"

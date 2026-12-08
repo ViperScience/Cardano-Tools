@@ -112,12 +112,12 @@ from cardano_tools import NodeCLI, NodeCLIError
 cli = NodeCLI(
     "/usr/local/bin/cardano-cli",
     "/run/cardano/node.socket",
-    "/var/lib/cardano-tools",          # working directory for generated files
-    network="--testnet-magic 1",       # default "--mainnet"; a list also works
+    "/var/lib/cardano-tools",  # working directory for generated files
+    network="--testnet-magic 1",  # default "--mainnet"; a list also works
     # check_version=True, ttl_buffer=1000, era="latest", timeout=60
 )
 
-tip = cli.tip()                        # Tip(slot, epoch, era, block, hash, sync_progress, ...)
+tip = cli.tip()  # Tip(slot, epoch, era, block, hash, sync_progress, ...)
 print(tip.epoch, tip.slot, tip.sync_progress)
 ```
 
@@ -143,11 +143,11 @@ from cardano_tools import LeadershipScheduleNotReady
 
 slots = cli.leadership_schedule(
     "/etc/cardano/shelley-genesis.json",
-    "pool1...",                         # bech32 or 56-char hex; validated first
-    "current",                          # or "next"
+    "pool1...",  # bech32 or 56-char hex; validated first
+    "current",  # or "next"
     vrf_skey_file="/keys/vrf.skey",
 )
-for s in slots:                         # sorted LeaderSlot(slot, time) in UTC
+for s in slots:  # sorted LeaderSlot(slot, time) in UTC
     print(s.slot, s.time.isoformat())
 
 try:
@@ -445,8 +445,13 @@ They are not run in CI, and the script refuses to run against mainnet:
     CT_ALLOW_TX=1 \
     scripts/integration-test.sh
 
+Or copy `.env.example` to `.env` (gitignored), fill it in and run
+`scripts/integration-test.sh`; variables already set in the environment win.
+Put paths there, never key contents.
+
 Only `CT_CARDANO_CLI` and `CT_NODE_SOCKET` are required. Tests whose variables
-are unset are skipped, `CT_NETWORK` defaults to preprod (`--testnet-magic 1`),
+are unset are skipped, `CT_NETWORK` defaults to preprod (`--testnet-magic 1`;
+use `--testnet-magic 2` for preview, with that network's Shelley genesis),
 and results are written to `reports/integration.xml`.
 
 Releases: bump the version in `pyproject.toml`, update `CHANGELOG.md`, then push

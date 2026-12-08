@@ -27,8 +27,8 @@ and run with `scripts/integration-test.sh`.
 | `get_mempool_info` | `query tx-mempool <net> info --output-json` | updated: network flag was missing (always failed); returns `dict` | `test_get_mempool_info` | `test_mempool` |
 | `get_mempool_next_tx` | `query tx-mempool <net> next-tx --output-json` | updated: as above | `test_get_mempool_next_tx` | `test_mempool` |
 | `tx_in_mempool` | `query tx-mempool <net> tx-exists TXID --output-json` | updated: returns `bool`, validates the ID | `test_tx_in_mempool*` | `test_mempool` |
-| `get_min_utxo` | — (protocol parameters) | ok: offline estimate, errs high | `test_get_min_utxo` | `test_protocol_parameters` |
-| `calc_min_utxo` | `<era> transaction calculate-min-required-utxo` | ok (new): exact value | `test_calc_min_utxo*` | `test_offline_key_and_address_commands` |
+| `get_min_utxo` | — (protocol parameters) | ok: offline estimate, errs high; no longer used for coin selection | `test_get_min_utxo` | `test_protocol_parameters` |
+| `calc_min_utxo` | `<era> transaction calculate-min-required-utxo` | ok (new): exact value; used by every transaction builder for change and token outputs | `test_calc_min_utxo*`, `test_*_uses_exact_min_utxo` | `test_offline_key_and_address_commands` |
 | `make_address` | `address key-gen`, `<era> stake-address key-gen`, `address build`, `<era> stake-address build` | updated: argv list | `test_make_address*`, `test_paths_with_spaces_*` | `test_offline_key_and_address_commands` |
 | `get_key_hash` | `address key-hash` | ok | `test_get_key_hash` | `test_offline_key_and_address_commands` |
 | `get_utxos` | `query utxo --address A --output-json` | updated: JSON instead of the text table; `TxIx`, `Lovelace` and token amounts are `int` | `test_get_utxos_*` | `test_payment_address_readable` |
@@ -49,8 +49,8 @@ and run with `scripts/integration-test.sh`.
 | `sign_transaction` | `<era> transaction sign` | updated: output next to the tx (was CWD) | `test_sign_transaction*` | `test_send_payment_to_self` |
 | `get_txid` | `<era> transaction txid --output-json` | ok (new) | `test_get_txid` | `test_send_payment_to_self` |
 | `submit_transaction` | `<era> transaction txid`, `<era> transaction submit` | updated: txid from `transaction txid`, not parsed from submit output | `test_submit_transaction*` | `test_send_payment_to_self` |
-| `register_stake_pool` | stake-pool registration-certificate, build-raw, sign, submit | updated: deposit from `stakePoolDeposit` (genesis unused); certificate generated once | `test_register_stake_pool` | — (spends a deposit) |
-| `update_stake_pool_registration` | as above | updated: certificate generated once | `test_update_stake_pool_registration` | — (needs a registered pool) |
+| `register_stake_pool` | stake-pool registration-certificate, build-raw, sign, submit | updated: deposit from `stakePoolDeposit` (genesis unused); certificate generated once; `delegate_owners=True` adds owner delegation certificates | `test_register_stake_pool*` | — (spends a deposit) |
+| `update_stake_pool_registration` | as above | updated: certificate generated once; `delegate_owners=` as above | `test_update_stake_pool_registration` | — (needs a registered pool) |
 | `retire_stake_pool` | deregistration-certificate, build-raw, sign, submit | updated | `test_retire_stake_pool` | — (retires a pool) |
 | `get_stake_pool_id` | `<era> stake-pool id` | ok | `test_get_stake_pool_id` | `test_offline_pool_commands` |
 | `leadership_schedule` | `query leadership-schedule --output-json [--vrf-signing-key-file /dev/stdin]` | ok (new) | `test_leadership` | `test_leadership_schedule_*` |
@@ -100,7 +100,9 @@ request timeout. No wallet server is available for integration tests.
 | `get_assets` / `get_asset` | `GET .../assets[/{policy}[/{name}]]` | updated | `test_endpoints` |
 | `estimate_tx_fee` | `POST .../payment-fees` | updated | `test_endpoints` |
 | `send_lovelace` / `send_ada` | `POST .../transactions` | updated: `send_ada` sends integer lovelace | `test_send_ada_converts_*`, `test_http_error_raises_*` |
-| `send_tokens` / `send_batch_tx` | `POST .../transactions` | updated: batch no longer mutates the caller's payments | `test_send_tokens_*`, `test_send_batch_*` |
+| `send_tokens` / `send_batch_tx` | `POST .../payment-fees`, `POST .../transactions` | updated: minimum ada from the wallet's `minimum_coins` (was a hard-coded Alonzo constant); batch no longer mutates the caller's payments | `test_send_tokens_*`, `test_send_batch_*` |
+| `minimum_coins` | `POST /v2/wallets/{id}/payment-fees` | new: per-output minimum lovelace computed by the wallet | `test_minimum_coins` |
+| `join_drep` | `PUT /v2/dreps/{drep}/wallets/{id}` | new: vote delegation (required for reward withdrawals since Conway) | `test_join_drep*` |
 | `construct_transaction` / `sign_transaction` / `decode_transaction` / `submit_transaction` | `POST .../transactions-{construct,sign,decode,submit}` | updated | `test_endpoints` |
 | `create_migration_plan` / `migrate_wallet` | `POST .../migrations[/plan]` | updated | `test_endpoints` |
 | `list_stake_keys` / `list_stake_pools` / `estimate_delegation_fee` | `GET .../stake-keys`, `GET /v2/stake-pools?stake=`, `GET .../delegation-fees` | updated | `test_endpoints` |
@@ -117,7 +119,7 @@ the cardano-wallet CLI documentation.
 | Method | cardano-wallet command | Status | Unit test |
 |---|---|---|---|
 | `recovery_phrase_generate` | `recovery-phrase generate --size=N` | updated: argv list | `test_cli_recovery_phrase` |
-| `create_wallet` | `wallet create from-recovery-phrase --port --address-pool-gap NAME` (interactive) | updated: raises on failure, never logs the terminal buffer | `test_cli_create_wallet_*` |
+| `create_wallet` | `wallet create from-recovery-phrase {from-genesis,from-tip} --port --address-pool-gap NAME` (interactive) | updated: restoration mode was missing (required by v2026-10-07, so every call failed); raises on failure, never logs the terminal buffer | `test_cli_create_wallet_*` |
 | `create_wallet_from_key` / `get_all_wallets` / `get_wallet` / `delete_wallet` | `wallet create from-public-key`, `wallet list`, `wallet get`, `wallet delete` (all `--port`) | updated: `--port` was missing on some; raise on failure | `test_cli_commands_are_argv_lists_with_port`, `test_cli_failure_raises` |
 | `get_wallet_by_name` / `get_balance` | (via the above) | updated | `test_cli_commands_are_argv_lists_with_port` |
 | `get_utxo_stats` / `get_utxo_snapshot` | `wallet utxo`, `wallet utxo-snapshot` | updated | `test_cli_commands_are_argv_lists_with_port` |

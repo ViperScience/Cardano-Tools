@@ -114,6 +114,8 @@ capture stake_address_registration_certificate latest stake-address registration
 POLICY="$(cat "$OUT/transaction_policyid.stdout")"
 capture transaction_calculate_min_required_utxo latest transaction calculate-min-required-utxo \
     --protocol-params-file "$TMP/pp.json" --tx-out "$ADDR+0 + 1 $POLICY.4e4654"
+capture transaction_calculate_min_required_utxo_ada latest transaction \
+    calculate-min-required-utxo --protocol-params-file "$TMP/pp.json" --tx-out "$ADDR+0"
 capture error_build_raw_bad_txin latest transaction build-raw --tx-in nothex#0 \
     --tx-out "$ADDR+5000000" --invalid-hereafter 1000 --fee 0 --out-file "$TMP/bad.raw"
 

@@ -8,8 +8,8 @@ Severity: **high** = wrong money/keys/security or silent failure in unattended
 use; **medium** = wrong result in some cases, or a real hazard with a workaround;
 **low** = hygiene.
 
-Summary: 18 high (all fixed), 15 medium (10 fixed, 5 to file as issues), 10 low
-(8 fixed, 2 left as is). No open high findings.
+Summary: 18 high (all fixed), 15 medium (all fixed), 10 low (8 fixed, 2 left as
+is). No open high or medium findings.
 
 ## High
 
@@ -48,11 +48,11 @@ Summary: 18 high (all fixed), 15 medium (10 fixed, 5 to file as issues), 10 low
 | M8 | tx builders | Draft files not removed when an exception occurred mid-build. | Fixed: `try/finally` cleanup; tested on the error path. |
 | M9 | `WalletHTTP.forget_transaction` / `update_settings` / boolean query params | `forget` used `GET` (no-op); `update_settings` ignored `smash_source`; `True`/`False` sent instead of `true`/`false`. | Fixed (verified against cardano-wallet v2026-10-07 `swagger.yaml`). |
 | M10 | `NodeCLI` / `WalletCLI` | No subprocess timeout; a hung CLI blocks a job forever. | Fixed: 60 s default (`NodeCLI(timeout=)`, `cli.timeout`), none for the leader schedule. |
-| M11 | `register_stake_pool` / `update_stake_pool_registration` | Generated owner delegation certificates, then didn't include them, and generated the pool certificate twice. Owners must delegate separately. | Fixed the duplication; delegation stays a separate step (documented). **To file:** decide whether registration should include owner delegation (needs stake-key witnesses). |
-| M12 | `utils.minimum_utxo`, `get_min_utxo`, token tx builders | Alonzo "words" formula; Babbage+ uses `(160 + output size) × coinsPerUTxOByte`. Measured on preprod it errs **high** (999 920 vs exact 969 750 lovelace ADA-only), so outputs are valid but over-funded. | Added exact `NodeCLI.calc_min_utxo` (CLI `calculate-min-required-utxo`). **To file:** switch coin selection to the exact value. |
-| M13 | `WalletHTTP.send_*` (`"withdrawal": "self"`) | Since the Conway era, reward withdrawals require the stake key to delegate its vote to a DRep; wallets without one fail. | **To file:** add `join_drep` (`PUT /dreps/{id}/wallets/{wid}`) and document. The failure now surfaces as `WalletError`. |
-| M14 | `WalletHTTP.send_tokens` / `send_batch_tx` | Minimum ADA pre-fill uses a hard-coded Alonzo constant. | **To file:** use network parameters, or let the wallet compute it. |
-| M15 | `WalletCLI` | Flags couldn't be verified against a binary (none installed) — only against documentation. | **To file:** verify with the current cardano-wallet binary. |
+| M11 | `register_stake_pool` / `update_stake_pool_registration` | Generated owner delegation certificates, then didn't include them, and generated the pool certificate twice. Owners must delegate separately. | Fixed: certificate generated once; new `delegate_owners=True` puts one delegation certificate per owner after the pool certificate (the owner keys already witness the tx). Off by default so existing callers don't change behavior. |
+| M12 | `utils.minimum_utxo`, `get_min_utxo`, token tx builders | Alonzo "words" formula; Babbage+ uses `(160 + output size) × coinsPerUTxOByte`. Measured on preprod it errs **high** (999 920 vs exact 969 750 lovelace ADA-only), so outputs are valid but over-funded. | Fixed: new `NodeCLI.calc_min_utxo` (CLI `calculate-min-required-utxo`) is used for every change and token output in `build_raw_transaction`, `build_send_tx`, `build_mint_transaction`, `build_burn_transaction`. `get_min_utxo` stays as the offline estimate. |
+| M13 | `WalletHTTP.send_*` (`"withdrawal": "self"`) | Since the Conway era, reward withdrawals require the stake key to delegate its vote to a DRep; wallets without one fail. | Fixed: new `WalletHTTP.join_drep(wallet_id, passphrase, drep)` (`PUT /dreps/{drep}/wallets/{id}`; DRep ID, `abstain` or `no_confidence`). |
+| M14 | `WalletHTTP.send_tokens` / `send_batch_tx` | Minimum ADA pre-fill uses a hard-coded Alonzo constant. | Fixed: the wallet computes it. New `minimum_coins()` asks `payment-fees` with zero-ada outputs (the wallet's balancer assigns the minimum to those: `assignMinimalAdaQuantitiesToOutputsWithoutAda` in cardano-balance-transaction) and reads `minimum_coins`. |
+| M15 | `WalletCLI` | Flags couldn't be verified against a binary (none installed) — only against documentation. | Checked against the v2026-10-07 CLI parser source (`lib/application/lib/Cardano/Wallet/Application/CLI.hs`). Found: `wallet create from-recovery-phrase` now requires a restoration-mode subcommand, so `create_wallet` always failed. Fixed (`restoration_mode="from-genesis"` default, or `"from-tip"`). Prompts, `--port`, `--address-pool-gap`, `recovery-phrase generate --size` match. Not yet run against the binary itself. |
 
 ## Low
 

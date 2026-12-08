@@ -33,6 +33,10 @@ def chain(fake_cli):
     fake_cli.on("query", "protocol-parameters", fixture="query_protocol_parameters")
     fake_cli.on("query", "utxo", fixture="query_utxo_synthetic")
     fake_cli.on("transaction", "calculate-min-fee", fixture="transaction_calculate_min_fee")
+    # ADA-only minimum (real capture). Tests with token outputs add their own rule.
+    fake_cli.on(
+        "calculate-min-required-utxo", fixture="transaction_calculate_min_required_utxo_ada"
+    )
     fake_cli.on("transaction", "build-raw", fixture="transaction_build_raw")
     fake_cli.on("transaction", "sign", fixture="transaction_sign")
     fake_cli.on("transaction", "txid", fixture="transaction_txid")
@@ -383,6 +387,25 @@ def test_build_raw_transaction(node, chain, working_dir):
     assert not list(working_dir.glob("*.draft"))  # cleaned up
 
 
+def min_utxo_queries(fake_cli):
+    return [
+        a[a.index("--tx-out") + 1] for a in fake_cli.argvs() if "calculate-min-required-utxo" in a
+    ]
+
+
+def test_build_raw_transaction_uses_exact_min_utxo(node, chain):
+    """Change of 980 000 is valid (exact minimum 969 750) though below the old
+    estimate (999 920): one UTxO is enough."""
+    change = 980_000
+    node.build_raw_transaction(
+        ADDR, receive_addrs=[OTHER_ADDR], payments=[10_000_000 - FEE - change]
+    )
+    final = build_raws(chain)[-1]
+    assert value_of(final, "--tx-in") == ["1" * 64 + "#0"]
+    assert value_of(final)[0] == f"{ADDR}+{change}"
+    assert min_utxo_queries(chain) == [f"{ADDR}+0"]
+
+
 def test_build_raw_transaction_selects_more_utxos(node, chain):
     node.build_raw_transaction(ADDR, receive_addrs=[OTHER_ADDR], payments=[12_000_000])
     final = build_raws(chain)[-1]
@@ -511,6 +534,29 @@ def test_register_stake_pool(node, chain):
     assert sign.count("--signing-key-file") == 3
 
 
+def test_register_stake_pool_can_delegate_owners(node, chain):
+    rich = {"4" * 64 + "#0": {"address": ADDR, "value": {"lovelace": 1_000_000_000}}}
+    chain.on("query", "utxo", first=True, stdout=json.dumps(rich))
+    chain.on("stake-pool", "registration-certificate")
+    chain.on("stake-address", "stake-delegation-certificate")
+    node.register_stake_pool(
+        "POOL", 1_000_000, 340_000_000, 1, "cold.vkey", "cold.skey", "vrf.vkey", "r.vkey",
+        ["o1.vkey", "o2.vkey"], ["o1.skey", "o2.skey"], ADDR, "p.skey", pool_relays=[],
+        delegate_owners=True,
+    )  # fmt: skip
+    certs = value_of(build_raws(chain)[-1], "--certificate-file")
+    assert len(certs) == 3
+    assert "POOL_registration" in certs[0]  # pool certificate first
+    assert "o1_delegation" in certs[1] and "o2_delegation" in certs[2]
+    delegations = [a for a in chain.argvs() if "stake-delegation-certificate" in a]
+    assert [a[a.index("--cold-verification-key-file") + 1] for a in delegations] == [
+        "cold.vkey",
+        "cold.vkey",
+    ]
+    sign = next(a for a in chain.argvs() if "sign" in a)
+    assert sign.count("--signing-key-file") == 4  # 2 owners + cold + payment
+
+
 def test_update_stake_pool_registration(node, chain):
     chain.on("stake-pool", "registration-certificate")
     node.update_stake_pool_registration(
@@ -582,6 +628,13 @@ def test_days2epochs(node):
 def test_generate_policy(node, fake_cli):
     fake_cli.on("transaction", "policyid", fixture="transaction_policyid")
     assert node.generate_policy("policy.json") == POLICY
+
+
+def test_build_mint_transaction_uses_exact_min_utxo(node, chain):
+    node.build_mint_transaction(POLICY, ["NFT"], [1], ADDR, 1, "policy.json")
+    queries = min_utxo_queries(chain)
+    assert f"{ADDR}+0" in queries  # change output
+    assert any(POLICY in q and q.startswith(f"{ADDR}+0") for q in queries)  # token output
 
 
 def test_build_mint_transaction_keeps_names_and_quantities_aligned(node, chain):

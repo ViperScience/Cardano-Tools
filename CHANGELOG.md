@@ -67,6 +67,11 @@ shipped with that node release); see "Tested versions" below.
 - **VRF key from memory:** `vrf_skey_text=` passes the key envelope on stdin
   (`--vrf-signing-key-file /dev/stdin`), never in argv, files or logs. Verified
   with cardano-cli 11.2.3.0 against a synced preprod node.
+- `register_stake_pool(..., delegate_owners=True)` / `update_stake_pool_registration(...)`:
+  owner delegation certificates in the same transaction (off by default).
+- `WalletHTTP.join_drep()` (vote delegation; since Conway, needed before
+  reward withdrawals) and `WalletHTTP.minimum_coins()`.
+- `WalletCLI.create_wallet(..., restoration_mode="from-genesis" | "from-tip")`.
 - `NodeCLI.calc_min_utxo(addr, tokens)` (exact, via the CLI), `NodeCLI.get_txid()`,
   `CardanoNode.command()`, `CliResult`, `py.typed`, type hints throughout.
 - Exported from `cardano_tools`: `NodeCLIError`, `LeadershipScheduleNotReady`,
@@ -86,7 +91,11 @@ and now raise through the normal `check=True` path.
 
 ### Fixes
 
-See `REVIEW.md` for every finding. Highlights: IPv6 relays, mint/burn
+See `REVIEW.md` for every finding. Highlights: transaction builders use the
+exact minimum UTxO from the CLI (the 2.x estimate over-funded outputs);
+`WalletHTTP.send_tokens`/`send_batch_tx` use the wallet's minimum ada instead
+of an Alonzo constant; `WalletCLI.create_wallet` (missing restoration mode,
+rejected by current cardano-wallet); IPv6 relays, mint/burn
 name/quantity pairing, mempool queries (missing network flag), string-sorted
 UTxO selection, `empty_account` with native assets, `--ttl` →
 `--invalid-hereafter`, `--minting-script-file` → `--mint-script-file`,

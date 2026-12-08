@@ -128,19 +128,72 @@ def test_confirm_tx_expired_and_timeout(http, monkeypatch):
         http.confirm_tx("w1", "tx1", timeout=-1)
 
 
-def test_send_tokens_raises_lovelace_to_minimum(http):
-    http.responses.append(FakeResponse(202, {"id": "tx1"}))
+def _min_coins(*values):
+    return FakeResponse(
+        202, {"minimum_coins": [{"quantity": v, "unit": "lovelace"} for v in values]}
+    )
+
+
+def test_send_tokens_raises_lovelace_to_wallet_minimum(http):
+    http.responses += [_min_coins(1_189_560), FakeResponse(202, {"id": "tx1"})]
     assets = [{"policy_id": "ab" * 28, "asset_name": "4e4654", "quantity": 1}]
     http.send_tokens("w1", "a", assets, PASSPHRASE, lovelace_amount=1)
-    assert http.calls[0]["json"]["payments"][0]["amount"]["quantity"] > 1_000_000
+    fees, send = http.calls
+    assert fees["url"].endswith("/wallets/w1/payment-fees")
+    # The estimate asks with zero ada so the wallet assigns the minimum itself.
+    assert fees["json"]["payments"][0]["amount"]["quantity"] == 0
+    assert fees["json"]["payments"][0]["assets"] == assets
+    assert "passphrase" not in fees["json"]
+    assert send["json"]["payments"][0]["amount"]["quantity"] == 1_189_560
 
 
-def test_send_batch_does_not_modify_callers_payments(http):
-    http.responses.append(FakeResponse(202, {"id": "tx1"}))
-    payments = [{"address": "a", "amount": {"quantity": 1, "unit": "lovelace"}}]
+def test_send_tokens_keeps_larger_amount(http):
+    http.responses += [_min_coins(1_189_560), FakeResponse(202, {"id": "tx1"})]
+    assets = [{"policy_id": "ab" * 28, "asset_name": "4e4654", "quantity": 1}]
+    http.send_tokens("w1", "a", assets, PASSPHRASE, lovelace_amount=5_000_000)
+    assert http.calls[1]["json"]["payments"][0]["amount"]["quantity"] == 5_000_000
+
+
+def test_send_batch_raises_each_payment_and_keeps_callers_list(http):
+    http.responses += [_min_coins(969_750, 1_189_560), FakeResponse(202, {"id": "tx1"})]
+    payments = [
+        {"address": "a", "amount": {"quantity": 1, "unit": "lovelace"}},
+        {"address": "b", "amount": {"quantity": 9_000_000, "unit": "lovelace"}},
+    ]
     http.send_batch_tx("w1", payments, PASSPHRASE)
-    assert payments[0]["amount"]["quantity"] == 1
-    assert http.calls[0]["json"]["payments"][0]["amount"]["quantity"] > 1
+    assert payments[0]["amount"]["quantity"] == 1  # caller's list not modified
+    sent = http.calls[1]["json"]["payments"]
+    assert [p["amount"]["quantity"] for p in sent] == [969_750, 9_000_000]
+
+
+def test_minimum_coins(http):
+    http.responses.append(_min_coins(969_750))
+    payment = {"address": "a", "amount": {"quantity": 7, "unit": "lovelace"}}
+    assert http.minimum_coins("w1", [payment]) == [969_750]
+    assert payment["amount"]["quantity"] == 7
+
+
+@pytest.mark.parametrize(
+    "drep",
+    ["abstain", "no_confidence", "drep1wqaz0q0zhtxlgn0ewssevn2mrtm30fgh2g7hr7z9rj5856457mm",
+     "drep_vkh15k6929drl7xt0spvudgcxndryn4kmlzpk4meed0xhqe254czjh2"],
+)  # fmt: skip
+def test_join_drep(http, drep):
+    http.responses.append(FakeResponse(202, {"id": "tx1"}))
+    assert http.join_drep("w1", PASSPHRASE, drep) == {"id": "tx1"}
+    call = http.calls[0]
+    assert (call["method"], call["url"]) == (
+        "PUT",
+        f"http://wallet:8090/v2/dreps/{drep}/wallets/w1",
+    )
+    assert call["json"] == {"passphrase": PASSPHRASE}
+
+
+@pytest.mark.parametrize("drep", ["", "pool1abc", "abstain/../x", "yes"])
+def test_join_drep_rejects_invalid(http, drep):
+    with pytest.raises(ValueError):
+        http.join_drep("w1", PASSPHRASE, drep)
+    assert http.calls == []
 
 
 def test_get_wallet_by_name(http):
@@ -285,3 +338,39 @@ def test_cli_create_wallet_success(tmp_path):
     )
     script.chmod(0o755)
     WalletCLI(script).create_wallet("w", "abandon art", PASSPHRASE)
+
+
+def _recording_wallet_script(tmp_path):
+    log = tmp_path / "argv"
+    script = tmp_path / "w.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" > "{log}"\n'
+        "echo 'Please enter the 15-24 word recovery phrase:'; read a\n"
+        "echo 'Please enter a 9-12 word second factor:'; read b\n"
+        "echo 'Please enter a passphrase:'; read c\n"
+        "echo 'Enter the passphrase a second time:'; read d\n"
+        "echo 'Ok.'\n"
+    )
+    script.chmod(0o755)
+    return script, log
+
+
+@pytest.mark.parametrize("mode", ["from-genesis", "from-tip"])
+def test_cli_create_wallet_passes_restoration_mode(tmp_path, mode):
+    """cardano-wallet v2026-10-07 requires the restoration mode right after
+    ``from-recovery-phrase`` (lib/application/.../CLI.hs, restorationModeOption)."""
+    script, log = _recording_wallet_script(tmp_path)
+    WalletCLI(script, port=9000).create_wallet("my w", "abandon art", PASSPHRASE,
+                                                restoration_mode=mode)  # fmt: skip
+    assert log.read_text().splitlines() == [
+        "wallet", "create", "from-recovery-phrase", mode,
+        "--port", "9000", "--address-pool-gap", "20", "my w",
+    ]  # fmt: skip
+
+
+def test_cli_create_wallet_rejects_unknown_restoration_mode(tmp_path):
+    script, log = _recording_wallet_script(tmp_path)
+    with pytest.raises(ValueError):
+        WalletCLI(script).create_wallet("w", "abandon art", PASSPHRASE, restoration_mode="x")
+    assert not log.exists()

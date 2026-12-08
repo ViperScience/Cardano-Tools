@@ -955,7 +955,7 @@ class NodeCLI:
                 f"Transaction failed due to insufficient funds. Account {payment_addr} is empty."
             )
         ttl = self._ttl()
-        min_utxo = self.get_min_utxo()
+        min_utxo = self.calc_min_utxo(payment_addr)
 
         tx_name = self._tx_name("tx")
         tx_draft_file = folder / f"{tx_name}.draft"
@@ -1085,13 +1085,23 @@ class NodeCLI:
         payment_skey: PathLike,
         offline: bool,
         cleanup: bool,
+        delegate_owners: bool,
         **cert_kwargs: Any,
     ) -> str:
         pool_cert_path = self.generate_stake_pool_cert(**cert_kwargs)
+        certs = [pool_cert_path]
+        if delegate_owners:
+            # After the pool certificate: certificates apply in order, so the
+            # pool is registered by the time the owners delegate to it.
+            certs += self.generate_delegation_cert(
+                cert_kwargs["owner_stake_vkeys"],
+                cert_kwargs["pool_cold_vkey"],
+                cert_kwargs.get("folder"),
+            )
         raw_tx = self.build_raw_transaction(
             payment_addr,
             witness_count=len(owner_stake_skeys) + 2,
-            certs=[pool_cert_path],
+            certs=certs,
             deposits=deposit,
             cleanup=cleanup,
         )
@@ -1125,18 +1135,21 @@ class NodeCLI:
         folder: PathLike | None = None,
         offline: bool = False,
         cleanup: bool = True,
+        delegate_owners: bool = False,
     ) -> str:
         """Register a new stake pool (pays the ``stakePoolDeposit``).
 
         The deposit comes from the current protocol parameters; ``genesis_file``
-        is no longer used. Owner stake addresses must be registered and
-        delegated separately. Returns the transaction ID if submitted, otherwise
-        the signed tx file path.
+        is no longer used. Owner stake addresses must already be registered.
+        With ``delegate_owners=True`` the transaction also delegates every
+        owner's stake to the pool (the owner keys already sign it); otherwise
+        delegate separately with :meth:`generate_delegation_cert`. Returns the
+        transaction ID if submitted, otherwise the signed tx file path.
         """
         deposit = int(self.get_protocol_parameters()["stakePoolDeposit"])
         return self._pool_registration_tx(
             deposit, payment_addr, pool_cold_skey, owner_stake_skeys, payment_skey,
-            offline, cleanup,
+            offline, cleanup, delegate_owners,
             pool_name=pool_name, pool_pledge=pool_pledge, pool_cost=pool_cost,
             pool_margin=pool_margin, pool_cold_vkey=pool_cold_vkey, pool_vrf_key=pool_vrf_key,
             pool_reward_vkey=pool_reward_vkey, owner_stake_vkeys=owner_stake_vkeys,
@@ -1164,14 +1177,17 @@ class NodeCLI:
         folder: PathLike | None = None,
         offline: bool = False,
         cleanup: bool = True,
+        delegate_owners: bool = False,
     ) -> str:
         """Update an existing pool registration (no deposit).
 
-        Returns the transaction ID if submitted, otherwise the signed tx file path.
+        ``delegate_owners=True`` also delegates every owner's stake to the pool
+        (useful when adding owners). Returns the transaction ID if submitted,
+        otherwise the signed tx file path.
         """
         return self._pool_registration_tx(
             0, payment_addr, pool_cold_skey, owner_stake_skeys, payment_skey,
-            offline, cleanup,
+            offline, cleanup, delegate_owners,
             pool_name=pool_name, pool_pledge=pool_pledge, pool_cost=pool_cost,
             pool_margin=pool_margin, pool_cold_vkey=pool_cold_vkey, pool_vrf_key=pool_vrf_key,
             pool_reward_vkey=pool_reward_vkey, owner_stake_vkeys=owner_stake_vkeys,
@@ -1516,11 +1532,10 @@ class NodeCLI:
         selected, input_lovelace, output_tokens, return_tokens = self._get_token_utxos(
             from_addr, policy_id, [_hex_name(asset_name)], [quantity]
         )
-        params = self.get_protocol_parameters()
-        utxo_out = max(utils.minimum_utxo(params, output_tokens.keys()), _ada_to_lovelace(ada))
-        utxo_ret = utils.minimum_utxo(params, return_tokens.keys()) if return_tokens else 0
+        utxo_out = max(self.calc_min_utxo(to_addr, output_tokens), _ada_to_lovelace(ada))
+        utxo_ret = self.calc_min_utxo(from_addr, return_tokens) if return_tokens else 0
         ttl = self._ttl()
-        min_utxo = self.get_min_utxo()
+        min_utxo = self.calc_min_utxo(from_addr)
         ada_utxos = sorted(
             self.get_utxos(from_addr, filter="Lovelace"), key=lambda u: u["Lovelace"]
         )
@@ -1636,11 +1651,8 @@ class NodeCLI:
         if not utxos:
             raise NodeCLIError("No ADA-only UTxOs for minting.")
         ttl = self._ttl()
-        min_utxo = self.get_min_utxo()
-        utxo_out = max(
-            utils.minimum_utxo(self.get_protocol_parameters(), mint_tokens.keys()),
-            _ada_to_lovelace(ada),
-        )
+        min_utxo = self.calc_min_utxo(payment_addr)
+        utxo_out = max(self.calc_min_utxo(payment_addr, mint_tokens), _ada_to_lovelace(ada))
         extra = ["--mint", mint_value, "--mint-script-file", str(minting_script)]
         if tx_metadata is not None:
             extra += ["--metadata-json-file", str(tx_metadata)]
@@ -1708,12 +1720,14 @@ class NodeCLI:
             payment_addr, policy_id, hex_names or [""], quantities
         )
         ttl = self._ttl()
-        min_utxo = self.get_min_utxo()
+        min_utxo = self.calc_min_utxo(payment_addr)
         burn_value = " + ".join(f"{-q} {a}" for a, q in burn_tokens.items())
         extra = ["--mint", burn_value, "--mint-script-file", str(minting_script)]
         if tx_metadata is not None:
             extra += ["--metadata-json-file", str(tx_metadata)]
-        min_utxo_ret = utils.minimum_utxo(self.get_protocol_parameters(), return_tokens.keys())
+        min_utxo_ret = (
+            self.calc_min_utxo(payment_addr, return_tokens) if return_tokens else min_utxo
+        )
 
         tx_name = self._tx_name("tx")
         tx_draft_file = folder / f"{tx_name}.draft"
