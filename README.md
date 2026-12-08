@@ -12,17 +12,27 @@ pip install cardano-tools
 
 Cardano Tools supports Python 3.10 – 3.13.
 
-### Tested versions
+### Compatibility
 
-| Component | Version |
-|---|---|
-| cardano-node | 11.1.3 |
-| cardano-cli | 11.2.3.0 (shipped with node 11.1.3) |
-| cardano-wallet | API of `v2026-10-07` |
-| cncli | 6.8.3 |
+Each cardano-tools release is tested against the versions in its row. Other
+versions may work, but are not tested.
 
-`NodeCLI` logs a warning when it finds a different cardano-cli version
-(`check_version=False` skips the check). Upgrading from 2.x? Read the
+| cardano-tools | cardano-node | cardano-cli | cncli | cardano-wallet | Python |
+|---|---|---|---|---|---|
+| 3.0.0 | 11.1.3 | 11.2.3.0 | 6.8.3 ¹ | v2026-10-07 (API) | 3.10 – 3.13 |
+
+¹ cncli 6.8.3 `pool-stake` and `snapshot` fail against cardano-node 11.1.3,
+and its `sync` cannot start a new preview database; see [cncli](#cncli).
+
+`NodeCLI` and `Cncli` log a warning when they find a different cardano-cli or
+cncli version (`check_version=False` skips the check).
+
+When a release moves to new versions, add a row at the top of this table and
+update, in the same change: `LATEST_SUPPORTED_NODE_VERSION` /
+`LATEST_SUPPORTED_CLI_VERSION` (`cardano_tools/cli_tools.py`),
+`LATEST_SUPPORTED_CNCLI_VERSION` (`cardano_tools/cncli_tools.py`),
+`tests/integration/VERSIONS`, the fixtures (`scripts/capture-fixtures.sh`), and
+the "Tested versions" table in `CHANGELOG.md`. Upgrading from 2.x? Read the
 [changelog](CHANGELOG.md): 3.0 raises on every failure.
 
 ## Usage

@@ -36,6 +36,11 @@ DEFAULT_ERA = "latest"
 #: Default subprocess timeout in seconds.
 DEFAULT_TIMEOUT = 60.0
 
+#: Lovelace written into draft transactions where the final amount is not known
+#: yet: the smallest value with the largest (9-byte) CBOR encoding, so a draft is
+#: never smaller than the final transaction and its fee is never too low.
+_DRAFT_LOVELACE = 2**32
+
 _HEX56 = re.compile(r"[0-9a-f]{56}")
 _TXID = re.compile(r"[0-9a-f]{64}")
 
@@ -98,7 +103,7 @@ def _stderr_summary(stderr: str) -> str:
     summary = lines[0]
     error_line = next((ln for ln in lines[1:] if ln.startswith("Error:")), None)
     if error_line:
-        summary += " " + (error_line[:200] + "..." if len(error_line) > 200 else error_line)
+        summary += " " + (error_line[:1000] + "..." if len(error_line) > 1000 else error_line)
     return summary
 
 
@@ -992,10 +997,8 @@ class NodeCLI:
         for cert_path in certs or []:
             cert_args += ["--certificate-file", str(cert_path)]
         total_payments = sum(payments)
-        pymt_args_zero: list[str] = []
         pymt_args: list[str] = []
         for addr, amt in zip(receive_addrs, payments, strict=True):
-            pymt_args_zero += _tx_out(addr, 0)
             pymt_args += _tx_out(addr, amt)
 
         utxos = sorted(
@@ -1020,7 +1023,7 @@ class NodeCLI:
                 selected.append(utxo)
                 utxo_total += utxo["Lovelace"]
                 self._build_raw(
-                    [*_tx_ins(selected), *_tx_out(payment_addr, utxo_total), *pymt_args_zero,
+                    [*_tx_ins(selected), *_tx_out(payment_addr, utxo_total), *pymt_args,
                      *cert_args],
                     ttl, 999_999, tx_draft_file,
                 )  # fmt: skip
@@ -1436,9 +1439,9 @@ class NodeCLI:
         ttl = self._ttl()
         tx_draft_file = self.working_dir / f"{tx_name}.draft"
         tx_raw_file = self.working_dir / f"{tx_name}.raw"
-        draft_outs = _tx_out(receive_addr, 0)
+        draft_outs = _tx_out(receive_addr, _DRAFT_LOVELACE)
         if not same:
-            draft_outs += _tx_out(payment_addr, 0)
+            draft_outs += _tx_out(payment_addr, _DRAFT_LOVELACE)
         try:
             selected: list[dict[str, Any]] = []
             utxo_total = min_fee = 0
@@ -1608,11 +1611,11 @@ class NodeCLI:
         )
 
         def outputs(extra_ada: bool) -> list[str]:
-            outs = _tx_out(to_addr, 0, output_tokens)
+            outs = _tx_out(to_addr, _DRAFT_LOVELACE, output_tokens)
             if return_tokens:
-                outs += _tx_out(from_addr, 0, return_tokens)
+                outs += _tx_out(from_addr, _DRAFT_LOVELACE, return_tokens)
             if extra_ada:
-                outs += _tx_out(from_addr, 0)
+                outs += _tx_out(from_addr, _DRAFT_LOVELACE)
             return outs
 
         use_ada_utxo = input_lovelace - utxo_out - utxo_ret >= min_mult * min_utxo

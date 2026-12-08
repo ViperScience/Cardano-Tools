@@ -682,3 +682,66 @@ def test_build_send_tx_empty_asset_name(node, chain):
 def test_build_send_tx_not_enough_tokens(node, chain):
     with pytest.raises(NodeCLIError, match="Not enough"):
         node.build_send_tx(OTHER_ADDR, ADDR, 99, POLICY, asset_name="NFT")
+
+
+# ---- fee drafts ------------------------------------------------------------------
+def _cbor_uint_size(n: int) -> int:
+    return 1 if n < 24 else 2 if n < 2**8 else 3 if n < 2**16 else 5 if n < 2**32 else 9
+
+
+def _lovelace_sizes(argv):
+    """CBOR sizes of every output's lovelace, largest first."""
+    sizes = [_cbor_uint_size(int(out.split("+")[1].split()[0])) for out in value_of(argv)]
+    return sorted(sizes, reverse=True)
+
+
+def _check_drafts_not_smaller(chain):
+    """The fee comes from the last draft: it may not encode its outputs smaller
+    than the final transaction (a smaller draft underpays: FeeTooSmallUTxO)."""
+    builds = build_raws(chain)
+    final = builds[-1]
+    drafts = [b for b in builds[:-1] if b[b.index("--fee") + 1] == "999999"]
+    assert drafts
+    fee_draft = drafts[-1]
+    assert len(value_of(fee_draft)) == len(value_of(final))
+    sizes, final_sizes = _lovelace_sizes(fee_draft), _lovelace_sizes(final)
+    assert all(d >= f for d, f in zip(sizes, final_sizes, strict=True)), (sizes, final_sizes)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            lambda n: n.build_raw_transaction(
+                ADDR, receive_addrs=[OTHER_ADDR], payments=[1_500_000]
+            ),
+            id="build_raw_transaction",
+        ),
+        pytest.param(
+            lambda n: n.build_send_tx(OTHER_ADDR, ADDR, 2, POLICY, asset_name="NFT", ada=2),
+            id="build_send_tx",
+        ),
+        pytest.param(
+            lambda n: n.build_mint_transaction(POLICY, ["A"], [1], ADDR, 1, "policy.json"),
+            id="build_mint_transaction",
+        ),
+        pytest.param(
+            lambda n: n.build_burn_transaction(POLICY, ["NFT"], [-2], ADDR, 1, "policy.json"),
+            id="build_burn_transaction",
+        ),
+        pytest.param(
+            lambda n: n.claim_staking_rewards(
+                STAKE_ADDR, "s.skey", OTHER_ADDR, "p.skey", payment_addr=ADDR
+            ),
+            id="claim_staking_rewards",
+        ),
+    ],
+)
+def test_fee_drafts_are_never_smaller_than_the_final_tx(node, chain, build):
+    chain.on(
+        "query",
+        "stake-address-info",
+        stdout=json.dumps([{"address": STAKE_ADDR, "rewardAccountBalance": 5_000_000}]),
+    )
+    build(node)
+    _check_drafts_not_smaller(chain)

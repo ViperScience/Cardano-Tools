@@ -88,7 +88,10 @@ and now raise through the normal `check=True` path.
 
 ### Fixes
 
-Highlights (the commit history has the full list): transaction builders use the
+Highlights (the commit history has the full list): fees were computed from
+drafts with smaller (zero) output amounts than the final transaction, so
+`send_payment`, `build_send_tx` and `claim_staking_rewards` could underpay
+(`FeeTooSmallUTxO`, found on preview); transaction builders use the
 exact minimum UTxO from the CLI (the 2.x estimate over-funded outputs);
 `WalletHTTP.send_tokens`/`send_batch_tx` use the wallet's minimum ada instead
 of an Alonzo constant; `WalletCLI.create_wallet` (missing restoration mode,

@@ -55,6 +55,14 @@ if [[ -n "${CT_CARDANO_NODE:-}" ]]; then
         echo "WARNING: cardano-node differs from tests/integration/VERSIONS" >&2
     fi
 fi
+if [[ -n "${CT_CNCLI:-}" ]]; then
+    cncli_version="$("$CT_CNCLI" --version | head -1 | awk '{print $2}')"
+    cncli_version="${cncli_version#v}"
+    echo "cncli       : $cncli_version (tested: $(want cncli))"
+    if [[ "$cncli_version" != "$(want cncli)" ]]; then
+        echo "WARNING: cncli differs from tests/integration/VERSIONS" >&2
+    fi
+fi
 echo "network     : $CT_NETWORK"
 echo "transactions: $([[ "${CT_ALLOW_TX:-}" == 1 ]] && echo enabled || echo disabled)"
 echo
