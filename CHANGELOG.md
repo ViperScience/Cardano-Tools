@@ -56,24 +56,14 @@ shipped with that node release); see "Tested versions" below.
 ### Additions
 
 - **cncli wrapper** (`cardano_tools.cncli_tools`): `Cncli` with `sync`/`start_sync`,
-  `ping`, `status`/`is_synced`, `nonce`, `leaderlog` (typed `LeaderLog`,
-  UTC times, bech32 pool IDs, VRF key on stdin), `validate`, `challenge`/`sign`/
-  `verify`, `sendslots`/`start_sendtip`, `snapshot`, `pool_stake`; `CncliError`
-  and `CncliDbNotSynced`. Tested with cncli 6.8.3.
-- `NodeCLI.stake_snapshot(pool_id) -> StakeSnapshot` (`query stake-snapshot`),
-  with `for_ledger_set()` giving the pool and total stake a leader log needs.
-- `NodeCLI.tip() -> Tip` (typed; `sync_progress` is a float 0–100;
-  `slot_in_epoch`/`slots_to_epoch_end` may be `None`).
-- `NodeCLI.leadership_schedule(genesis_file, pool_id, which, *, vrf_skey_file=None,
-  vrf_skey_text=None) -> list[LeaderSlot]`: JSON output, UTC datetimes, sorted
-  by slot; validates the pool ID (hex or bech32) before running the CLI; an
-  empty list only when the CLI exits 0; no timeout.
-- `LeadershipScheduleNotReady` (a `NodeCLIError`): `which="next"` before the
-  next epoch can be computed. cardano-cli 11.2.3.0 reports this as a
-  `PastHorizon` error with exit code 1 until roughly 70% through the epoch.
-- **VRF key from memory:** `vrf_skey_text=` passes the key envelope on stdin
-  (`--vrf-signing-key-file /dev/stdin`), never in argv, files or logs. Verified
-  with cardano-cli 11.2.3.0 against a synced preprod node.
+  `ping`, `status`/`is_synced`, `nonce`, `leaderlog` (typed `LeaderLog`, UTC
+  times, bech32 pool IDs, VRF key on stdin, stake fetched with `pool-stake`
+  when given `socket_path`), `pool_stake` (`PoolStakes`), `leaderlog_stake`,
+  `validate` (`ValidatedBlock`), `dump_block` (`Block`, header parsed),
+  `challenge`/`sign`/`verify`, `sendslots`/`start_sendtip`, `snapshot`;
+  `CncliError` and `CncliDbNotSynced`. Tested with cncli 6.8.3.
+- `NodeCLI.stake_snapshot(pool_id) -> StakeSnapshot`: stake for leader logs
+  while the released cncli cannot read it from cardano-node 11.
 - `register_stake_pool(..., delegate_owners=True)` / `update_stake_pool_registration(...)`:
   owner delegation certificates in the same transaction (off by default).
 - `WalletHTTP.join_drep()` (vote delegation; since Conway, needed before

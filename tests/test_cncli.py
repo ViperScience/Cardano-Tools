@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from cardano_tools import (
+    Block,
     Cncli,
     CncliDbNotSynced,
     CncliError,
@@ -305,6 +306,23 @@ def test_invalid_ledger_set(cncli, bad):
         cncli.nonce(bad)
 
 
+def test_validate(cncli, fake_cncli):
+    fake_cncli.on("validate", fixture="validate")  # real capture (preprod)
+    block = cncli.validate(DUMP_POINT_HASH[:10])
+    assert block.hash == DUMP_POINT_HASH
+    assert (block.block_number, block.slot) == (1233840, DUMP_POINT_SLOT)
+    assert block.orphaned is False
+    assert len(block.prev_hash) == 64
+    assert arg(fake_cncli.argvs()[0], "--hash") == DUMP_POINT_HASH[:10]
+
+
+def test_validate_orphaned(cncli, fake_cncli):
+    data = json.loads(cncli_text("validate"))
+    data["status"] = "orphaned"
+    fake_cncli.on("validate", stdout=json.dumps(data))
+    assert cncli.validate(DUMP_POINT_HASH).orphaned is True
+
+
 def test_validate_missing_block(cncli, fake_cncli):
     fake_cncli.on("validate", fixture="validate_missing")
     with pytest.raises(CncliError, match="Block not found"):
@@ -471,7 +489,97 @@ def test_start_sendtip(cncli, fake_cncli):
     assert arg(fake_cncli.argvs()[0], "--cardano-node") == "/usr/bin/cardano-node"
 
 
-# ---- snapshots (cncli) --------------------------------------------------------
+# ---- stake (cncli pool-stake) -------------------------------------------------
+# Output format of cncli main (ba38163+, writes "<pool hex>,<stake>,<total>,"),
+# taken from its tests/cli_outcomes.rs. SYNTHETIC: the released 6.8.3 cannot
+# produce it against cardano-node 11.1.3 (see test_pool_stake_node11_fails).
+POOL_STAKE_CSV = f"{'01' * 28},600,1020,\n{POOL_HEX},420,1020,\n"
+
+
+def test_pool_stake_parses_csv(cncli, fake_cncli):
+    fake_cncli.on("pool-stake", write={"--output-file": POOL_STAKE_CSV})
+    stakes = cncli.pool_stake("/sock dir/node.socket", "set")
+    assert stakes.name == "set" and stakes.total == 1020
+    assert stakes.stake_of(POOL_BECH32) == 420
+    assert stakes.stake_of("ab" * 28) == 0  # no stake in this snapshot
+    argv = fake_cncli.argvs()[0]
+    assert arg(argv, "--socket-path") == "/sock dir/node.socket"
+    assert arg(argv, "--name") == "set"
+    assert arg(argv, "--network-id") == "0"
+    assert arg(argv, "--network-magic") == "1"
+    assert not Path(arg(argv, "--output-file")).exists()  # temporary file removed
+
+
+def test_pool_stake_keeps_requested_output_file(cncli, fake_cncli, tmp_path):
+    fake_cncli.on("pool-stake", write={"--output-file": POOL_STAKE_CSV})
+    out = tmp_path / "mark.csv"
+    cncli.pool_stake("/sock", output_file=out)
+    assert out.read_text() == POOL_STAKE_CSV
+
+
+def test_pool_stake_node11_fails(cncli, fake_cncli):
+    """Real capture: cncli 6.8.3 against cardano-node 11.1.3."""
+    fake_cncli.on("pool-stake", fixture="pool_stake_node11")
+    with pytest.raises(CncliError, match="Unexpected array length"):
+        cncli.pool_stake("/sock")
+
+
+def test_pool_stake_inconsistent_totals(cncli, fake_cncli):
+    fake_cncli.on("pool-stake", write={"--output-file": f"{'01' * 28},1,5,\n{'02' * 28},1,6,\n"})
+    with pytest.raises(CncliError, match="inconsistent totals"):
+        cncli.pool_stake("/sock")
+
+
+def test_pool_stake_invalid_name(cncli):
+    with pytest.raises(ValueError):
+        cncli.pool_stake("/sock", "today")
+
+
+def test_pool_stake_mainnet_args(fake_cncli, tmp_path):
+    fake_cncli.on("pool-stake", write={"--output-file": ""})
+    c = Cncli(fake_cncli.path, tmp_path / "db", check_version=False)
+    assert c.pool_stake("/sock").total == 0
+    argv = fake_cncli.argvs()[0]
+    assert arg(argv, "--network-id") == "1"
+    assert arg(argv, "--network-magic") == str(MAINNET_MAGIC)
+
+
+@pytest.mark.parametrize(
+    "ledger_set, snapshot", [("next", "mark"), ("current", "set"), ("prev", "go")]
+)
+def test_leaderlog_stake_uses_matching_snapshot(cncli, fake_cncli, ledger_set, snapshot):
+    fake_cncli.on("pool-stake", write={"--output-file": POOL_STAKE_CSV})
+    assert cncli.leaderlog_stake("/sock", POOL_BECH32, ledger_set) == (420, 1020)
+    assert arg(fake_cncli.argvs()[0], "--name") == snapshot
+
+
+def test_leaderlog_fetches_stake_with_socket_path(cncli, fake_cncli):
+    fake_cncli.on("pool-stake", write={"--output-file": POOL_STAKE_CSV})
+    fake_cncli.on("leaderlog", fixture="leaderlog_syncing")
+    with pytest.raises(CncliDbNotSynced):
+        cncli.leaderlog(POOL_BECH32, ledger_set="next", socket_path="/sock",
+                        vrf_skey_file="vrf.skey")  # fmt: skip
+    stake_call, log_call = fake_cncli.argvs()
+    assert arg(stake_call, "--name") == "mark"
+    assert arg(log_call, "--pool-stake") == "420"
+    assert arg(log_call, "--active-stake") == "1020"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},  # neither stake nor socket
+        {"pool_stake": 1},  # only one of the two
+        {"socket_path": "/sock", "epoch": 7},  # epoch needs explicit stake
+    ],
+)
+def test_leaderlog_stake_arguments_validated(cncli, fake_cncli, kwargs):
+    with pytest.raises(ValueError):
+        cncli.leaderlog(POOL_HEX, vrf_skey_file="vrf.skey", **kwargs)
+    assert fake_cncli.calls() == []
+
+
+# ---- snapshot (cncli, per stake address) ---------------------------------------
 def test_snapshot_args(cncli, fake_cncli, tmp_path):
     fake_cncli.on("snapshot", write={"--output-file": "address,stake\n"})
     out = cncli.snapshot("/sock/node.socket", tmp_path / "mark.csv", "set")
@@ -489,13 +597,62 @@ def test_snapshot_incompatible_node_raises(cncli, fake_cncli, tmp_path):
         cncli.snapshot("/sock", tmp_path / "mark.csv")
 
 
-def test_pool_stake_mainnet_args(fake_cncli, tmp_path):
-    fake_cncli.on("pool-stake")
-    c = Cncli(fake_cncli.path, tmp_path / "db", check_version=False)
-    c.pool_stake("/sock", tmp_path / "p.csv")
+# ---- dump-block ----------------------------------------------------------------
+# Real capture from a preprod node: the point is block 35415242/6ae276..., and
+# the next block (35415298/a02a14...) was read independently from the cncli DB.
+DUMP_POINT_SLOT = 35415242
+DUMP_POINT_HASH = "6ae276a55ce409f1d52ca9bbe8fa089f288a90c2e18076ae121bf9d373595142"
+NEXT_SLOT = 35415298
+NEXT_HASH = "a02a14251ce94d3e122ce30543e9b254c6bec4995d394325a4e00678937440b9"
+
+
+def test_dump_block_returns_the_next_block(cncli, fake_cncli):
+    fake_cncli.on("dump-block", fixture="dump_block")
+    block = cncli.dump_block(DUMP_POINT_SLOT, DUMP_POINT_HASH, "127.0.0.1", 4001)
+    assert block.era == 6  # Babbage
+    assert block.slot == NEXT_SLOT
+    assert block.prev_hash == DUMP_POINT_HASH
+    assert block.hash == NEXT_HASH  # blake2b-256 of the header we located
+    assert block.block_number == 1233841
+    assert block.cbor_hex == cncli_text("dump_block").strip()
     argv = fake_cncli.argvs()[0]
-    assert arg(argv, "--network-id") == "1"
-    assert arg(argv, "--network-magic") == str(MAINNET_MAGIC)
+    assert arg(argv, "--intersect-slot") == str(DUMP_POINT_SLOT)
+    assert arg(argv, "--intersect-hash") == DUMP_POINT_HASH
+    assert arg(argv, "--network-magic") == "1"
+    assert arg(argv, "--port") == "4001"
+
+
+@pytest.mark.parametrize(
+    "fixture, message",
+    [
+        ("dump_block_not_found", "Intersection not found"),
+        ("dump_block_refused", "Connection refused"),
+    ],
+)
+def test_dump_block_errors(cncli, fake_cncli, fixture, message):
+    fake_cncli.on("dump-block", fixture=fixture)
+    with pytest.raises(CncliError, match=message):
+        cncli.dump_block(DUMP_POINT_SLOT, DUMP_POINT_HASH, "127.0.0.1", 4001)
+
+
+def test_dump_block_rejects_bad_hash_before_running(cncli, fake_cncli):
+    with pytest.raises(ValueError):
+        cncli.dump_block(1, "xyz", "127.0.0.1")
+    assert fake_cncli.calls() == []
+
+
+def test_dump_block_unparseable_output(cncli, fake_cncli):
+    fake_cncli.on("dump-block", stdout="zz")
+    with pytest.raises(CncliError, match="Unexpected dump-block output"):
+        cncli.dump_block(1, "ab", "127.0.0.1")
+    fake_cncli.on("dump-block", first=True, stdout="8206")  # Babbage tag, block missing
+    with pytest.raises(CncliError, match="Could not parse block"):
+        cncli.dump_block(1, "ab", "127.0.0.1")
+
+
+def test_block_byron_is_not_parsed():
+    block = Block.from_cbor(bytes.fromhex("820180"))  # [1, []]
+    assert block.era == 1 and block.slot is None and block.hash is None
 
 
 def test_leaderlog_parsing_fields_are_typed():

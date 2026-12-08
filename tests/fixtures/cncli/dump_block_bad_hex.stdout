@@ -1,0 +1,4 @@
+{
+  "errorMessage": "Invalid hex: Odd number of digits",
+  "status": "error"
+}

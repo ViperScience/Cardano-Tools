@@ -359,20 +359,15 @@ Sending an NFT is also covered.
 
 ### cncli
 
-`Cncli` wraps [cncli](https://github.com/cardano-community/cncli) (sync, ping,
-status, nonce, leaderlog, validate, PoolTool challenge/sign/verify, sendslots,
-sendtip, snapshot, pool-stake). Every failure raises `CncliError`; a database
-behind the tip raises its subclass `CncliDbNotSynced`.
+`Cncli` wraps [cncli](https://github.com/cardano-community/cncli): sync, ping,
+status, nonce, leaderlog, validate, pool-stake, snapshot, dump-block, and the
+PoolTool commands (challenge/sign/verify, sendslots, sendtip). Every failure
+raises `CncliError`; a database behind the tip raises its subclass
+`CncliDbNotSynced`.
 
 ```python
-from cardano_tools import Cncli, NodeCLI
+from cardano_tools import Cncli
 
-node = NodeCLI(
-    "/usr/local/bin/cardano-cli",
-    "/run/cardano/node.socket",
-    "/var/lib/cardano-tools",
-    network="--testnet-magic 1",
-)
 cncli = Cncli(
     "/usr/local/bin/cncli",
     "/var/lib/cncli/cncli.db",
@@ -382,11 +377,19 @@ cncli = Cncli(
 )
 cncli.sync("127.0.0.1", 3001)  # returns at the tip; start_sync() keeps following
 
-# Stake for the epoch you ask about: "current" uses the set snapshot, "next" mark.
-pool_stake, active_stake = node.stake_snapshot("pool1...").for_ledger_set("next")
-log = cncli.leaderlog("pool1...", pool_stake, active_stake, "next", vrf_skey_file="/keys/vrf.skey")
+# The stake comes from `cncli pool-stake` (the snapshot matching the ledger set).
+log = cncli.leaderlog(
+    "pool1...",
+    ledger_set="next",
+    socket_path="/run/cardano/node.socket",
+    vrf_skey_file="/keys/vrf.skey",
+)
 for s in log.assigned_slots:  # sorted AssignedSlot(no, slot, slot_in_epoch, time)
     print(s.slot, s.time.isoformat())
+
+# Debugging: the block that follows a point, with its header parsed.
+block = cncli.dump_block(slot, block_hash, "127.0.0.1", 3001)
+print(block.block_number, block.slot, block.hash, len(block.cbor))
 ```
 
 Notes:
@@ -400,10 +403,21 @@ Notes:
   file.
 - cncli 6.8.3 crashes resolving remote host names, so the wrapper resolves them
   in Python first (`resolve=False` turns this off).
-- Known cncli 6.8.3 problems: `snapshot` and `pool-stake` fail against
-  cardano-node 11.1.3 ("Unexpected array length"; use `NodeCLI.stake_snapshot`),
-  and syncing **preview** from genesis fails ("First block number must be
-  positive"). Preprod and mainnet sync normally.
+
+Known problems with the released cncli 6.8.3 and cardano-node 11.1.3:
+
+- `pool-stake` and `snapshot` fail ("Unexpected array length: expected 3, got
+  2"). cncli's main branch fixed `pool-stake` (commit `ba38163`, not yet
+  released); `snapshot` is still affected there. Until a release, pass the
+  stake to `leaderlog` from cardano-cli instead:
+
+  ```python
+  pool_stake, active_stake = node.stake_snapshot("pool1...").for_ledger_set("next")
+  log = cncli.leaderlog("pool1...", pool_stake, active_stake, "next", vrf_skey_file="/keys/vrf.skey")
+  ```
+
+- Syncing **preview** from genesis into a new database failed in our tests
+  ("First block number must be positive").
 
 ### The Cardano Wallet
 The Cardano-Tools library contains an interface to the [Cardano wallet back end](https://github.com/cardano-foundation/cardano-wallet), which may be accessed via either the CLI or through HTTP requests.

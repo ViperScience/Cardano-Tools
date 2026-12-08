@@ -136,12 +136,13 @@ All new in 3.0. Unit tests replay real cncli output from `tests/fixtures/cncli`.
 | `sync` / `start_sync` | `sync --host --port --network-magic --shelley-genesis-hash --db [--use-redb] [--no-service]` | ok; genesis hash computed from the file. Preview from genesis fails in cncli 6.8.3 | `test_sync_*`, `test_start_sync_returns_process` | `synced` fixture |
 | `status` / `is_synced` | `status --db --byron-genesis --shelley-genesis` | ok; `CncliDbNotSynced` when behind | `test_status_ok`, `test_not_synced_*` | `synced` fixture |
 | `nonce` | `nonce ... --ledger-set \| --epoch` | ok | `test_nonce*` | `test_nonce` |
-| `leaderlog` | `leaderlog ... --pool-id --pool-vrf-skey --pool-stake --active-stake --tz` | ok; bech32 → hex, key on stdin, UTC | `test_leaderlog*` | `test_leaderlog_matches_cardano_cli`, `test_leaderlog_stdin_matches_file` |
-| `validate` | `validate --db --hash` | ok | `test_validate*` | `test_validate_recent_block` |
+| `leaderlog` | `leaderlog ... --pool-id --pool-vrf-skey --pool-stake --active-stake --tz` | ok; bech32 → hex, key on stdin, UTC; stake from `pool-stake` with `socket_path=` | `test_leaderlog*` | `test_leaderlog_matches_cardano_cli`, `test_leaderlog_stdin_matches_file` |
+| `validate` | `validate --db --hash` | ok; typed `ValidatedBlock` (orphaned flag) | `test_validate*` | `test_validate_and_dump_block` |
 | `challenge` / `sign` / `verify` | `challenge`, `sign`, `verify` | ok; `verify` returns False for a bad proof, raises for a key-hash mismatch | `test_challenge`, `test_sign*`, `test_verify*` | `test_sign_and_verify` |
 | `sendslots` / `start_sendtip` | `sendslots`, `sendtip` | wrapped; not run (need a PoolTool API key) | `test_sendslots`, `test_start_sendtip` | — |
-| `snapshot` / `pool_stake` | `snapshot`, `pool-stake` | wrapped; **fail against node 11.1.3** in cncli 6.8.3 (real capture) | `test_snapshot*`, `test_pool_stake_mainnet_args` | — |
-| — | `dump-block` | not wrapped (debugging aid) | — | — |
+| `pool_stake` / `leaderlog_stake` | `pool-stake --socket-path --network-magic --network-id --name --output-file` | ok on cncli main (`ba38163`+); **fails against node 11.1.3 with 6.8.3** (real capture). CSV parsed to `PoolStakes`; ledger set → snapshot (next→mark, current→set, prev→go) | `test_pool_stake*`, `test_leaderlog_stake_*` | `test_pool_stake_from_cncli` (xfail on 6.8.3) |
+| `snapshot` | `snapshot ... --stake-prefix` | wrapped; fails against node 11.1.3 (6.8.3 and main) | `test_snapshot*` | — |
+| `dump_block` | `dump-block --host --port --network-magic --intersect-slot --intersect-hash` | ok; returns the block **after** the point; `Block` with era, block number, slot, prev hash, header hash | `test_dump_block*`, `test_block_byron_is_not_parsed` | `test_validate_and_dump_block` |
 
-`NodeCLI.stake_snapshot` (`query stake-snapshot`) supplies the leader-log stake
-values: `test_stake_snapshot*`.
+`NodeCLI.stake_snapshot` (`query stake-snapshot`) is the stopgap for leader-log
+stake while the released cncli can't read it: `test_stake_snapshot*`.

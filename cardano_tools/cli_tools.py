@@ -1279,8 +1279,10 @@ class NodeCLI:
     def stake_snapshot(self, pool_id: str) -> StakeSnapshot:
         """Query the mark/set/go stake snapshots for one pool (``query stake-snapshot``).
 
-        ``pool_id`` may be hex or bech32. Use :meth:`StakeSnapshot.for_ledger_set`
-        to get the values ``cncli leaderlog`` needs.
+        ``pool_id`` may be hex or bech32. :meth:`StakeSnapshot.for_ledger_set`
+        gives the values ``cncli leaderlog`` needs. Prefer
+        :meth:`cardano_tools.Cncli.leaderlog_stake`; this is the workaround while
+        the released cncli (6.8.3) cannot read stake from cardano-node 11.
         """
         validate_pool_id(pool_id)
         data = self._run_json(

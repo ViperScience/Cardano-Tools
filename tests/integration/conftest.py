@@ -87,3 +87,8 @@ def cncli(network, genesis):
 def cncli_node() -> tuple[str, int]:
     """A node-to-node endpoint (host, port) of a node on the same network."""
     return env("CT_CNCLI_HOST"), int(os.environ.get("CT_CNCLI_PORT", "3001"))
+
+
+@pytest.fixture(scope="session")
+def socket_path() -> str:
+    return env("CT_NODE_SOCKET")

@@ -9,12 +9,17 @@ a remote host name). All three raise.
 
 Typical leader-log workflow::
 
-    node = NodeCLI(cardano_cli, socket, workdir, network="--testnet-magic 1")
     cncli = Cncli(cncli_bin, db, byron_genesis, shelley_genesis,
                   network="--testnet-magic 1")
     cncli.sync("127.0.0.1", 3001)          # until the DB is at the tip
-    snap = node.stake_snapshot(pool_id)
-    pool_stake, active_stake = snap.for_ledger_set("next")
+    log = cncli.leaderlog(pool_id, ledger_set="next", socket_path=socket,
+                          vrf_skey_file=vrf_skey)
+
+The stake comes from ``cncli pool-stake``. The released cncli 6.8.3 cannot
+read it from cardano-node 11 (fixed on cncli main, not yet released); until
+then pass it in from :meth:`cardano_tools.NodeCLI.stake_snapshot`::
+
+    pool_stake, active_stake = node.stake_snapshot(pool_id).for_ledger_set("next")
     log = cncli.leaderlog(pool_id, pool_stake, active_stake, "next",
                           vrf_skey_file=vrf_skey)
 """
@@ -30,6 +35,7 @@ import re
 import signal
 import socket
 import subprocess
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -49,6 +55,10 @@ DEFAULT_TIMEOUT = 60.0
 MAINNET_MAGIC = 764824073
 
 LedgerSet = Literal["prev", "current", "next"]
+SnapshotName = Literal["mark", "set", "go"]
+
+#: The ledger snapshot whose stake a leader log for each ledger set uses.
+LEDGER_SET_SNAPSHOT: dict[str, SnapshotName] = {"next": "mark", "current": "set", "prev": "go"}
 
 _NOT_SYNCED_MARKER = "db not fully synced"
 _VERIFY_FAILED_MARKER = "verification failed"
@@ -192,6 +202,158 @@ class LeaderLog:
             max_performance=float(data["maxPerformance"]),
             assigned_slots=slots,
         )
+
+
+@dataclass(frozen=True)
+class ValidatedBlock:
+    """A block found in the cncli database by ``cncli validate``."""
+
+    block_number: int
+    slot: int
+    hash: str
+    prev_hash: str
+    pool_id: str  # hex
+    leader_vrf: str
+    orphaned: bool
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> ValidatedBlock:
+        return cls(
+            block_number=int(data["block_number"]),
+            slot=int(data["slot_number"]),
+            hash=str(data["hash"]),
+            prev_hash=str(data["prev_hash"]),
+            pool_id=str(data["pool_id"]),
+            leader_vrf=str(data["leader_vrf"]),
+            orphaned=data.get("status") == "orphaned",
+        )
+
+
+@dataclass(frozen=True)
+class PoolStakes:
+    """Per-pool stake in one ledger snapshot (``cncli pool-stake``), in lovelace."""
+
+    name: str  # "mark", "set" or "go"
+    total: int  # total active stake in the snapshot
+    pools: dict[str, int]  # hex pool ID -> stake; pools with zero stake are absent
+
+    @classmethod
+    def from_csv(cls, name: str, text: str) -> PoolStakes:
+        """Parse cncli's ``<pool hex>,<stake>,<total>,`` lines."""
+        pools: dict[str, int] = {}
+        totals: set[int] = set()
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            fields = line.rstrip(",").split(",")
+            if len(fields) != 3 or not _HEX.fullmatch(fields[0]):
+                raise CncliError(f"Unexpected pool-stake line {lineno}: {line[:120]!r}")
+            pools[fields[0]] = int(fields[1])
+            totals.add(int(fields[2]))
+        if len(totals) > 1:
+            raise CncliError(f"pool-stake output has inconsistent totals: {sorted(totals)}")
+        return cls(name=name, total=totals.pop() if totals else 0, pools=pools)
+
+    def stake_of(self, pool_id: str) -> int:
+        """Stake of one pool (hex or bech32 ID); 0 if it has none in this snapshot."""
+        return self.pools.get(pool_id_to_hex(pool_id), 0)
+
+
+@dataclass(frozen=True)
+class Block:
+    """A block from ``cncli dump-block``.
+
+    ``era`` is the hard-fork-combinator tag (0 Byron EBB, 1 Byron, 2 Shelley,
+    3 Allegra, 4 Mary, 5 Alonzo, 6 Babbage, 7 Conway). The header fields are
+    parsed for Shelley and later blocks and are None for Byron.
+    """
+
+    cbor: bytes
+    era: int
+    block_number: int | None
+    slot: int | None
+    prev_hash: str | None
+    hash: str | None  # blake2b-256 of the header
+
+    @property
+    def cbor_hex(self) -> str:
+        return self.cbor.hex()
+
+    @classmethod
+    def from_cbor(cls, cbor: bytes) -> Block:
+        try:
+            pos, major, length = _cbor_head(cbor, 0)
+            if major != 4 or length != 2:
+                raise ValueError("expected [era, block]")
+            pos, major, era = _cbor_head(cbor, pos)
+            if major != 0:
+                raise ValueError("expected an era tag")
+            if era < 2:  # Byron: different layout, not parsed
+                return cls(cbor, era, None, None, None, None)
+            pos, major, _ = _cbor_head(cbor, pos)  # block
+            if major != 4:
+                raise ValueError("expected a block array")
+            header_start = pos
+            header_end = _cbor_skip(cbor, header_start)
+            pos, major, _ = _cbor_head(cbor, header_start)  # header = [body, signature]
+            pos, major, _ = _cbor_head(cbor, pos)  # header body
+            if major != 4:
+                raise ValueError("expected a header body array")
+            pos, _, block_number = _cbor_head(cbor, pos)
+            pos, _, slot = _cbor_head(cbor, pos)
+            pos, major, size = _cbor_head(cbor, pos)
+            if major == 2:
+                prev_hash: str | None = cbor[pos : pos + size].hex()
+            elif major == 7:  # null: first block after genesis
+                prev_hash = None
+            else:
+                raise ValueError("unexpected prev_hash type")
+        except (IndexError, ValueError) as exc:
+            raise CncliError(f"Could not parse block CBOR: {exc}") from exc
+        block_hash = hashlib.blake2b(cbor[header_start:header_end], digest_size=32).hexdigest()
+        return cls(cbor, era, block_number, slot, prev_hash, block_hash)
+
+
+def _cbor_head(buf: bytes, pos: int) -> tuple[int, int, int]:
+    """Read one CBOR head: (position after it, major type, argument). -1 = indefinite."""
+    initial = buf[pos]
+    major, info = initial >> 5, initial & 0x1F
+    pos += 1
+    if info < 24:
+        return pos, major, info
+    if info in (24, 25, 26, 27):
+        size = 1 << (info - 24)
+        return pos + size, major, int.from_bytes(buf[pos : pos + size], "big")
+    if info == 31 and major in (2, 3, 4, 5, 7):
+        return pos, major, -1
+    raise ValueError(f"unsupported CBOR head 0x{initial:02x}")
+
+
+def _cbor_skip(buf: bytes, pos: int) -> int:
+    """Position just after the CBOR item starting at ``pos``."""
+    pos, major, arg = _cbor_head(buf, pos)
+    if major in (0, 1):
+        return pos
+    if major == 7:
+        if arg == -1:
+            raise ValueError("unexpected break")
+        return pos
+    if major in (2, 3):
+        if arg != -1:
+            return pos + arg
+        while buf[pos] != 0xFF:
+            pos = _cbor_skip(buf, pos)
+        return pos + 1
+    if major == 6:  # tag: skip the tagged item
+        return _cbor_skip(buf, pos)
+    items = arg * (2 if major == 5 else 1)
+    if arg != -1:
+        for _ in range(items):
+            pos = _cbor_skip(buf, pos)
+        return pos
+    while buf[pos] != 0xFF:
+        pos = _cbor_skip(buf, pos)
+    return pos + 1
 
 
 def genesis_hash(genesis_file: PathLike) -> str:
@@ -459,13 +621,15 @@ class Cncli:
             return False
         return True
 
-    def validate(self, block_hash: str) -> dict[str, Any]:
-        """Check a (full or partial) block hash against the database's chain.
+    def validate(self, block_hash: str) -> ValidatedBlock:
+        """Look up a (full or partial) block hash in the database.
 
-        Returns cncli's JSON (``status``, ``block_number``, ``slot_number``, ...).
+        ``orphaned`` is True if the block is not on the selected chain. Raises
+        CncliError ("Block not found") if the database does not have it.
         """
         _check_hex("block_hash", block_hash)
-        return self._run_json(["validate", "--db", str(self.db), "--hash", block_hash])
+        data = self._run_json(["validate", "--db", str(self.db), "--hash", block_hash])
+        return ValidatedBlock.from_json(data)
 
     def nonce(
         self,
@@ -490,10 +654,11 @@ class Cncli:
     def leaderlog(
         self,
         pool_id: str,
-        pool_stake: int,
-        active_stake: int,
+        pool_stake: int | None = None,
+        active_stake: int | None = None,
         ledger_set: LedgerSet | None = "current",
         *,
+        socket_path: PathLike | None = None,
         epoch: int | None = None,
         vrf_skey_file: PathLike | None = None,
         vrf_skey_text: str | None = None,
@@ -507,19 +672,36 @@ class Cncli:
         """Compute the pool's leader slots with cncli.
 
         ``pool_id`` may be hex or bech32 (cncli needs hex; converted here).
-        ``pool_stake`` and ``active_stake`` (lovelace) must come from the
-        snapshot that matches ``ledger_set``: see
-        :meth:`cardano_tools.NodeCLI.stake_snapshot` and
-        :meth:`~cardano_tools.cli_tools.StakeSnapshot.for_ledger_set`.
+
+        Stake (lovelace) must come from the snapshot that matches ``ledger_set``.
+        Either pass ``socket_path`` and the wrapper gets it with
+        :meth:`leaderlog_stake` (``cncli pool-stake``), or pass ``pool_stake``
+        and ``active_stake`` yourself, e.g. from
+        :meth:`cardano_tools.NodeCLI.stake_snapshot` while the released cncli
+        cannot read stake from cardano-node 11 (see :meth:`pool_stake`).
+
         ``vrf_skey_text`` is passed on stdin, never in argv or a file.
         ``tz`` defaults to UTC (cncli's own default is America/Los_Angeles).
         Raises :class:`CncliDbNotSynced` if the database is behind.
         """
+        key_arg, stdin = self._vrf_skey(vrf_skey_file, vrf_skey_text)
+        pool_hex = pool_id_to_hex(pool_id)
+        if pool_stake is None and active_stake is None:
+            if socket_path is None:
+                raise ValueError("Pass socket_path, or pool_stake and active_stake.")
+            if epoch is not None:
+                raise ValueError(
+                    "With epoch=, pass pool_stake and active_stake for that epoch's snapshot."
+                )
+            pool_stake, active_stake = self.leaderlog_stake(
+                socket_path, pool_hex, ledger_set or "current"
+            )
+        elif pool_stake is None or active_stake is None:
+            raise ValueError("Pass both pool_stake and active_stake, or neither.")
         if int(pool_stake) < 0 or int(active_stake) <= 0:
             raise ValueError("pool_stake must be >= 0 and active_stake > 0 (lovelace).")
-        key_arg, stdin = self._vrf_skey(vrf_skey_file, vrf_skey_text)
         args = ["leaderlog", "--db", str(self.db), *self._genesis_args(),
-                "--pool-id", pool_id_to_hex(pool_id), "--pool-vrf-skey", key_arg,
+                "--pool-id", pool_hex, "--pool-vrf-skey", key_arg,
                 "--pool-stake", str(int(pool_stake)), "--active-stake", str(int(active_stake)),
                 "--tz", tz, *self._ledger_args(ledger_set, epoch)]  # fmt: skip
         if consensus is not None:
@@ -600,16 +782,64 @@ class Cncli:
                 out.close()
 
     # ----------------------------------------------------- ledger snapshots
+    def pool_stake(
+        self,
+        socket_path: PathLike,
+        name: SnapshotName = "mark",
+        *,
+        output_file: PathLike | None = None,
+    ) -> PoolStakes:
+        """Per-pool stake of one ledger snapshot (``cncli pool-stake``).
+
+        ``output_file`` keeps cncli's CSV; by default it goes to a temporary
+        file that is removed. Needs a node-local socket.
+
+        Note: the released cncli 6.8.3 fails against cardano-node 11.1.3
+        ("Unexpected array length: expected 3, got 2"). cncli's main branch
+        fixed this (commit ba38163, querying the node's stake snapshots
+        directly); until a release includes it, use
+        :meth:`cardano_tools.NodeCLI.stake_snapshot`.
+        """
+        if name not in ("mark", "set", "go"):
+            raise ValueError(f"name must be 'mark', 'set' or 'go', not {name!r}")
+        with tempfile.TemporaryDirectory(prefix="cncli-pool-stake-") as tmp:
+            out = Path(output_file) if output_file is not None else Path(tmp) / f"{name}.csv"
+            self._run(
+                ["pool-stake", "--socket-path", str(socket_path), *self._network_id_args(),
+                 "--name", name, "--output-file", str(out)],
+                timeout=None,
+            )  # fmt: skip
+            try:
+                text = out.read_text()
+            except OSError as exc:
+                raise CncliError(f"cncli pool-stake wrote no output file: {exc}") from exc
+        return PoolStakes.from_csv(name, text)
+
+    def leaderlog_stake(
+        self, socket_path: PathLike, pool_id: str, ledger_set: LedgerSet = "current"
+    ) -> tuple[int, int]:
+        """(pool stake, total active stake) for a leader log of ``ledger_set``.
+
+        Uses the snapshot the ledger uses for that epoch: ``next`` -> mark,
+        ``current`` -> set, ``prev`` -> go.
+        """
+        if ledger_set not in LEDGER_SET_SNAPSHOT:
+            raise ValueError(f"ledger_set must be 'prev', 'current' or 'next', not {ledger_set!r}")
+        pool_hex = pool_id_to_hex(pool_id)
+        stakes = self.pool_stake(socket_path, LEDGER_SET_SNAPSHOT[ledger_set])
+        return stakes.stake_of(pool_hex), stakes.total
+
     def snapshot(
         self,
         socket_path: PathLike,
         output_file: PathLike,
-        name: Literal["mark", "set", "go"] = "mark",
+        name: SnapshotName = "mark",
     ) -> Path:
-        """Write a stake snapshot (per stake address) as CSV; return the file path.
+        """Write a stake snapshot (stake per stake address) as CSV; return the file path.
 
-        Note: cncli 6.8.3 fails against cardano-node 11.1.3 ("Unexpected array
-        length"); use :meth:`cardano_tools.NodeCLI.stake_snapshot` for leader logs.
+        Note: fails against cardano-node 11.1.3 with cncli 6.8.3, and still on
+        cncli's main branch as of commit 0dfe519 (same decoder problem as
+        :meth:`pool_stake`).
         """
         self._run(
             ["snapshot", "--socket-path", str(socket_path), *self._network_id_args(),
@@ -619,22 +849,36 @@ class Cncli:
         )  # fmt: skip
         return Path(output_file)
 
-    def pool_stake(
+    # ------------------------------------------------------------- debugging
+    def dump_block(
         self,
-        socket_path: PathLike,
-        output_file: PathLike,
-        name: Literal["mark", "set", "go"] = "mark",
-    ) -> Path:
-        """Write the per-pool stake of a snapshot as CSV; return the file path.
+        slot: int,
+        block_hash: str,
+        host: str,
+        port: int = 3001,
+        *,
+        resolve: bool = True,
+        timeout: float | EllipsisType | None = ...,
+    ) -> Block:
+        """Fetch the block that **follows** the point (``slot``, ``block_hash``).
 
-        Same node-compatibility note as :meth:`snapshot`.
+        cncli intersects the chain at that point and returns the next block
+        (so ``Block.prev_hash == block_hash``). Talks node-to-node to
+        ``host:port``. Raises CncliError ("Intersection not found") if the
+        point is not on the node's chain.
         """
-        self._run(
-            ["pool-stake", "--socket-path", str(socket_path), *self._network_id_args(),
-             "--name", name, "--output-file", str(output_file)],
-            timeout=None,
-        )  # fmt: skip
-        return Path(output_file)
+        _check_hex("block_hash", block_hash)
+        out = self._run(
+            ["dump-block", "--host", self.resolve_host(host) if resolve else host,
+             "--port", str(int(port)), "--network-magic", str(self.network_magic),
+             "--intersect-slot", str(int(slot)), "--intersect-hash", block_hash],
+            timeout=timeout,
+        ).stdout  # fmt: skip
+        try:
+            cbor = bytes.fromhex(out)
+        except ValueError as exc:
+            raise CncliError(f"Unexpected dump-block output: {out[:200]}") from exc
+        return Block.from_cbor(cbor)
 
     def _network_id_args(self) -> list[str]:
         return ["--network-magic", str(self.network_magic),

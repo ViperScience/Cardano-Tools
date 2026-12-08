@@ -145,3 +145,6 @@ viper_scripts/
 
 # test reports
 reports/
+
+# Local reference material (e.g. upstream source checkouts)
+.context/
