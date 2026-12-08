@@ -55,6 +55,13 @@ shipped with that node release); see "Tested versions" below.
 
 ### Additions
 
+- **cncli wrapper** (`cardano_tools.cncli_tools`): `Cncli` with `sync`/`start_sync`,
+  `ping`, `status`/`is_synced`, `nonce`, `leaderlog` (typed `LeaderLog`,
+  UTC times, bech32 pool IDs, VRF key on stdin), `validate`, `challenge`/`sign`/
+  `verify`, `sendslots`/`start_sendtip`, `snapshot`, `pool_stake`; `CncliError`
+  and `CncliDbNotSynced`. Tested with cncli 6.8.3.
+- `NodeCLI.stake_snapshot(pool_id) -> StakeSnapshot` (`query stake-snapshot`),
+  with `for_ledger_set()` giving the pool and total stake a leader log needs.
 - `NodeCLI.tip() -> Tip` (typed; `sync_progress` is a float 0–100;
   `slot_in_epoch`/`slots_to_epoch_end` may be `None`).
 - `NodeCLI.leadership_schedule(genesis_file, pool_id, which, *, vrf_skey_file=None,
@@ -91,7 +98,7 @@ and now raise through the normal `check=True` path.
 
 ### Fixes
 
-See `REVIEW.md` for every finding. Highlights: transaction builders use the
+Highlights (the commit history has the full list): transaction builders use the
 exact minimum UTxO from the CLI (the 2.x estimate over-funded outputs);
 `WalletHTTP.send_tokens`/`send_batch_tx` use the wallet's minimum ada instead
 of an Alonzo constant; `WalletCLI.create_wallet` (missing restoration mode,
@@ -117,6 +124,7 @@ argument), secrets possibly logged by `WalletCLI.create_wallet`.
 |---|---|
 | cardano-node | 11.1.3 |
 | cardano-cli | 11.2.3.0 |
+| cncli | 6.8.3 |
 | Network | preprod (`--testnet-magic 1`) |
 | Python | 3.10, 3.11, 3.12, 3.13 |
 

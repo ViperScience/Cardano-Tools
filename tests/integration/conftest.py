@@ -67,3 +67,23 @@ def payment_skey() -> Path:
 def allow_tx() -> None:
     if os.environ.get("CT_ALLOW_TX") != "1":
         pytest.skip("CT_ALLOW_TX=1 is not set (transaction tests submit to the testnet)")
+
+
+# ---- cncli -------------------------------------------------------------------------
+@pytest.fixture(scope="session")
+def cncli(network, genesis):
+    from cardano_tools import Cncli
+
+    return Cncli(
+        env("CT_CNCLI"),
+        env("CT_CNCLI_DB"),
+        env("CT_BYRON_GENESIS"),
+        genesis,
+        network=network,
+    )
+
+
+@pytest.fixture(scope="session")
+def cncli_node() -> tuple[str, int]:
+    """A node-to-node endpoint (host, port) of a node on the same network."""
+    return env("CT_CNCLI_HOST"), int(os.environ.get("CT_CNCLI_PORT", "3001"))

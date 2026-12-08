@@ -9,7 +9,17 @@ from .cli_tools import (
     LeaderSlot,
     NodeCLI,
     NodeCLIError,
+    StakeSnapshot,
     Tip,
+)
+from .cncli_tools import (
+    LATEST_SUPPORTED_CNCLI_VERSION,
+    AssignedSlot,
+    Cncli,
+    CncliDbNotSynced,
+    CncliError,
+    LeaderLog,
+    PingResult,
 )
 from .node_tools import CardanoNode, CardanoNodeError
 from .wallet_tools import WalletCLI, WalletError, WalletHTTP
@@ -21,14 +31,22 @@ except PackageNotFoundError:  # pragma: no cover - running from a source tree
 
 __all__ = [
     "LATEST_SUPPORTED_CLI_VERSION",
+    "LATEST_SUPPORTED_CNCLI_VERSION",
     "LATEST_SUPPORTED_NODE_VERSION",
+    "AssignedSlot",
     "CardanoNode",
     "CardanoNodeError",
     "CliResult",
+    "Cncli",
+    "CncliDbNotSynced",
+    "CncliError",
+    "LeaderLog",
     "LeaderSlot",
     "LeadershipScheduleNotReady",
     "NodeCLI",
     "NodeCLIError",
+    "PingResult",
+    "StakeSnapshot",
     "Tip",
     "WalletCLI",
     "WalletError",

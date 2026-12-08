@@ -126,6 +126,10 @@ fi
 capture query_utxo_empty query utxo "${NET[@]}" --address "$ADDR" --output-json
 
 # ---- Optional: leadership schedule ------------------------------------------
+if [[ -n "${CT_POOL_ID:-}" ]]; then
+    capture query_stake_snapshot query stake-snapshot "${NET[@]}" --stake-pool-id "$CT_POOL_ID" \
+        --output-json
+fi
 if [[ -n "${CT_POOL_ID:-}" && -n "${CT_VRF_SKEY:-}" && -n "${CT_SHELLEY_GENESIS:-}" ]]; then
     for which in current next; do
         capture "leadership_schedule_${which}" query leadership-schedule "${NET[@]}" \

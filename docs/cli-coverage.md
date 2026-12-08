@@ -124,3 +124,24 @@ the cardano-wallet CLI documentation.
 | `get_wallet_by_name` / `get_balance` | (via the above) | updated | `test_cli_commands_are_argv_lists_with_port` |
 | `get_utxo_stats` / `get_utxo_snapshot` | `wallet utxo`, `wallet utxo-snapshot` | updated | `test_cli_commands_are_argv_lists_with_port` |
 | `run_cli` | — | **removed**: used string commands; use the typed methods | — |
+
+## `cncli_tools.Cncli` (cncli 6.8.3)
+
+All new in 3.0. Unit tests replay real cncli output from `tests/fixtures/cncli`.
+
+| Method | cncli command | Status | Unit tests | Integration |
+|---|---|---|---|---|
+| `version` | `--version` | ok | `test_version*` | `test_version` |
+| `ping` | `ping --host --port --network-magic --timeout-seconds` | ok; host names resolved in Python (cncli segfaults on remote names) | `test_ping*`, `test_host_names_resolved_in_python` | `test_ping*` |
+| `sync` / `start_sync` | `sync --host --port --network-magic --shelley-genesis-hash --db [--use-redb] [--no-service]` | ok; genesis hash computed from the file. Preview from genesis fails in cncli 6.8.3 | `test_sync_*`, `test_start_sync_returns_process` | `synced` fixture |
+| `status` / `is_synced` | `status --db --byron-genesis --shelley-genesis` | ok; `CncliDbNotSynced` when behind | `test_status_ok`, `test_not_synced_*` | `synced` fixture |
+| `nonce` | `nonce ... --ledger-set \| --epoch` | ok | `test_nonce*` | `test_nonce` |
+| `leaderlog` | `leaderlog ... --pool-id --pool-vrf-skey --pool-stake --active-stake --tz` | ok; bech32 → hex, key on stdin, UTC | `test_leaderlog*` | `test_leaderlog_matches_cardano_cli`, `test_leaderlog_stdin_matches_file` |
+| `validate` | `validate --db --hash` | ok | `test_validate*` | `test_validate_recent_block` |
+| `challenge` / `sign` / `verify` | `challenge`, `sign`, `verify` | ok; `verify` returns False for a bad proof, raises for a key-hash mismatch | `test_challenge`, `test_sign*`, `test_verify*` | `test_sign_and_verify` |
+| `sendslots` / `start_sendtip` | `sendslots`, `sendtip` | wrapped; not run (need a PoolTool API key) | `test_sendslots`, `test_start_sendtip` | — |
+| `snapshot` / `pool_stake` | `snapshot`, `pool-stake` | wrapped; **fail against node 11.1.3** in cncli 6.8.3 (real capture) | `test_snapshot*`, `test_pool_stake_mainnet_args` | — |
+| — | `dump-block` | not wrapped (debugging aid) | — | — |
+
+`NodeCLI.stake_snapshot` (`query stake-snapshot`) supplies the leader-log stake
+values: `test_stake_snapshot*`.

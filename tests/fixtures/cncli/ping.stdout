@@ -1,0 +1,10 @@
+{
+  "status": "ok",
+  "host": "localhost",
+  "port": 4001,
+  "networkProtocolVersion": 14,
+  "dnsDurationMs": 0,
+  "connectDurationMs": 0,
+  "handshakeDurationMs": 0,
+  "durationMs": 1
+}

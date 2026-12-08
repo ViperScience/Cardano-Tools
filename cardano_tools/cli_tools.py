@@ -149,6 +149,59 @@ class LeaderSlot:
     time: datetime  # timezone-aware UTC
 
 
+@dataclass(frozen=True)
+class StakeSnapshot:
+    """One pool's stake and the total active stake in the three ledger snapshots (lovelace).
+
+    ``mark`` is taken at the end of the last epoch and used for the next epoch's
+    leader schedule, ``set`` for the current epoch's, ``go`` for the previous one's.
+    """
+
+    pool_id: str  # hex
+    pool_mark: int
+    pool_set: int
+    pool_go: int
+    total_mark: int
+    total_set: int
+    total_go: int
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> StakeSnapshot:
+        pools = data["pools"]
+        if len(pools) != 1:
+            raise ValueError(f"Expected one pool in the stake snapshot, got {len(pools)}")
+        ((pool_id, pool),) = pools.items()
+        total = data["total"]
+        return cls(
+            pool_id=pool_id,
+            pool_mark=int(pool["stakeMark"]),
+            pool_set=int(pool["stakeSet"]),
+            pool_go=int(pool["stakeGo"]),
+            total_mark=int(total["stakeMark"]),
+            total_set=int(total["stakeSet"]),
+            total_go=int(total["stakeGo"]),
+        )
+
+    def for_ledger_set(self, ledger_set: str) -> tuple[int, int]:
+        """(pool stake, total active stake) for ``"prev"``, ``"current"`` or ``"next"``."""
+        if ledger_set == "current":
+            return self.pool_set, self.total_set
+        if ledger_set == "next":
+            return self.pool_mark, self.total_mark
+        if ledger_set == "prev":
+            return self.pool_go, self.total_go
+        raise ValueError(f"ledger_set must be 'prev', 'current' or 'next', not {ledger_set!r}")
+
+
+def pool_id_to_hex(pool_id: str) -> str:
+    """Return the 56-char hex form of a hex or bech32 (``pool1...``) pool ID."""
+    validate_pool_id(pool_id)
+    if _HEX56.fullmatch(pool_id):
+        return pool_id
+    _, data = utils.bech32_decode(pool_id)
+    return bytes(data).hex()
+
+
 def _parse_utc(text: str) -> datetime:
     # Python 3.10's fromisoformat does not accept a trailing "Z".
     parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -1222,6 +1275,18 @@ class NodeCLI:
                 self._cleanup_file(pool_cert)
                 if raw_tx:
                     self._cleanup_file(raw_tx)
+
+    def stake_snapshot(self, pool_id: str) -> StakeSnapshot:
+        """Query the mark/set/go stake snapshots for one pool (``query stake-snapshot``).
+
+        ``pool_id`` may be hex or bech32. Use :meth:`StakeSnapshot.for_ledger_set`
+        to get the values ``cncli leaderlog`` needs.
+        """
+        validate_pool_id(pool_id)
+        data = self._run_json(
+            ["query", "stake-snapshot", *self.network, "--stake-pool-id", pool_id, "--output-json"]
+        )
+        return StakeSnapshot.from_json(data)
 
     def get_stake_pool_id(self, cold_vkey: PathLike) -> str:
         """Return the bech32 stake pool ID for a cold verification key."""

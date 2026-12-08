@@ -7,8 +7,12 @@ Behavior comes from the JSON file named by ``FAKE_CLI_SCENARIO``::
         {"match": ["query", "tip"],          # tokens that must appear in argv, in order
          "fixture": "query_tip",             # replay tests/fixtures/cli/query_tip.{stdout,stderr,rc}
          "stdout": "...", "stderr": "...", "rc": 0,   # or literal output (overrides fixture)
-         "write": {"--out-file": "text"}}    # write text to the path following a flag
+         "write": {"--out-file": "text"},    # write text to the path following a flag
+         "signal": 11}                       # or die from this signal (simulates a crash)
     ]}
+
+Fixtures are read from ``FAKE_CLI_FIXTURES`` (default ``tests/fixtures/cli``), so
+the same fake also stands in for other CLIs (e.g. cncli).
 
 The first matching rule wins; no match exits 99. Every call is appended as one
 JSON line to ``FAKE_CLI_LOG``: argv, the ``CARDANO_NODE_SOCKET_PATH`` it saw,
@@ -17,10 +21,11 @@ and stdin (read only when ``/dev/stdin`` appears in argv).
 
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
-FIXTURES = Path(__file__).resolve().parent.parent / "cli"
+DEFAULT_FIXTURES = Path(__file__).resolve().parent.parent / "cli"
 
 
 def is_subsequence(tokens, argv):
@@ -41,13 +46,14 @@ def main():
             }
             fh.write(json.dumps(entry) + "\n")
 
+    fixtures = Path(os.environ.get("FAKE_CLI_FIXTURES") or DEFAULT_FIXTURES)
     scenario = json.loads(Path(os.environ["FAKE_CLI_SCENARIO"]).read_text())
     for rule in scenario.get("rules", []):
         if not is_subsequence(rule["match"], argv):
             continue
         stdout, stderr, rc = "", "", 0
         if "fixture" in rule:
-            base = FIXTURES / rule["fixture"]
+            base = fixtures / rule["fixture"]
             stdout = base.with_suffix(".stdout").read_text()
             stderr = base.with_suffix(".stderr").read_text()
             rc = int(base.with_suffix(".rc").read_text())
@@ -59,6 +65,11 @@ def main():
                 Path(argv[argv.index(flag) + 1]).write_text(content)
         sys.stdout.write(stdout)
         sys.stderr.write(stderr)
+        if "signal" in rule:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            signal.signal(rule["signal"], signal.SIG_DFL)
+            os.kill(os.getpid(), rule["signal"])
         return rc
 
     sys.stderr.write(f"fake cardano-cli: no rule matches {argv}\n")

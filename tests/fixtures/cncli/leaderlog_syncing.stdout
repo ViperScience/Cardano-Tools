@@ -1,0 +1,4 @@
+{
+  "errorMessage": "Leaderlog error: db not fully synced! system_time: 1796696237, tip_time: 1668187864",
+  "status": "error"
+}

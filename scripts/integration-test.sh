@@ -10,6 +10,9 @@
 #   CT_POOL_ID, CT_VRF_SKEY            a testnet pool and its VRF signing key
 #   CT_TEST_PAYMENT_ADDR, CT_TEST_PAYMENT_SKEY   a funded testnet address
 #   CT_ALLOW_TX            must be 1 to run tests that submit transactions
+#   CT_CNCLI, CT_CNCLI_DB, CT_BYRON_GENESIS   cncli binary, its database, Byron genesis
+#   CT_CNCLI_HOST, CT_CNCLI_PORT              node-to-node endpoint cncli syncs from
+#   CT_VRF_VKEY_HASH       VRF key hash (with the .vkey next to CT_VRF_SKEY) for sign/verify
 #   CT_PYTHON              Python version to run with (default 3.13)
 #
 # Variables can also be put in a .env file at the repository root (gitignored;

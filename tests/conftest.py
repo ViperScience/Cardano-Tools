@@ -25,11 +25,17 @@ def fixture_text(name: str, ext: str = "stdout") -> str:
 class FakeCli:
     """Controls the fake cardano-cli for one test."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        name: str = "cardano-cli",
+        fixtures: Path | None = None,
+    ) -> None:
         # A directory with spaces, so every test also exercises argv handling.
         bindir = tmp_path / "bin dir"
-        bindir.mkdir()
-        self.path = bindir / "cardano-cli"
+        bindir.mkdir(exist_ok=True)
+        self.path = bindir / name
         self.path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_CLI}" "$@"\n')
         self.path.chmod(self.path.stat().st_mode | stat.S_IXUSR)
         self.scenario = tmp_path / "scenario.json"
@@ -38,6 +44,8 @@ class FakeCli:
         self._write()
         monkeypatch.setenv("FAKE_CLI_SCENARIO", str(self.scenario))
         monkeypatch.setenv("FAKE_CLI_LOG", str(self.log))
+        if fixtures is not None:
+            monkeypatch.setenv("FAKE_CLI_FIXTURES", str(fixtures))
 
     def _write(self) -> None:
         self.scenario.write_text(json.dumps({"rules": self.rules}))

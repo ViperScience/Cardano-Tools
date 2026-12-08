@@ -1,0 +1,12 @@
+error: The following required arguments were not provided:
+    --active-stake <active-stake>
+    --byron-genesis <byron-genesis>
+    --pool-id <pool-id>
+    --pool-stake <pool-stake>
+    --pool-vrf-skey <pool-vrf-skey>
+    --shelley-genesis <shelley-genesis>
+
+USAGE:
+    cncli leaderlog --active-stake <active-stake> --byron-genesis <byron-genesis> --consensus <consensus> --d <d> --db <db> --ledger-set <ledger-set> --pool-id <pool-id> --pool-stake <pool-stake> --pool-vrf-skey <pool-vrf-skey> --shelley-genesis <shelley-genesis> --tz <timezone>
+
+For more information try --help
