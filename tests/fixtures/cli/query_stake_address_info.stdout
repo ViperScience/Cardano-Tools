@@ -1,0 +1,13 @@
+[
+    {
+        "address": "stake_test1upteg2v0yqn82fq56xnuyraht0uk0g4jhsv8u7kgsnrvwhq3papgq",
+        "govActionDeposits": {},
+        "rewardAccountBalance": 0,
+        "stakeDelegation": {
+            "stakePoolBech32": "pool1qp2xfc2eml6ut7xvy20rlvc7vwxej0a5c07emt4v3nr3xju7rw0",
+            "stakePoolHex": "005464e159dff5c5f8cc229e3fb31e638d993fb4c3fd9daeac8cc713"
+        },
+        "stakeRegistrationDeposit": 2000000,
+        "voteDelegation": null
+    }
+]

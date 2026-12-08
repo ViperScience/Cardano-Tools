@@ -1,10 +1,9 @@
-from cardano_tools import WalletHTTP
 import logging
 import os
 
+from cardano_tools import WalletHTTP
 
 if __name__ == "__main__":
-
     cw_http = WalletHTTP(wallet_server="http://127.0.0.1", wallet_server_port=8090)
 
     logging.basicConfig(level=logging.DEBUG)

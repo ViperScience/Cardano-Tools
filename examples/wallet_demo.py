@@ -1,7 +1,7 @@
 import json
 import logging
 import math
-import time
+import os
 
 from cardano_tools import WalletCLI, WalletHTTP
 
@@ -96,8 +96,8 @@ def wallet_demo(
 
     if len(w1_token_balance) > 1:
         print(f"Getting first asset of {wallet1_name}...")
-        policy_id = w1_tokens[0].get("policy_id")
-        asset_name = w1_tokens[0].get("asset_name")
+        policy_id = w1_token_balance[0].get("policy_id")
+        asset_name = w1_token_balance[0].get("asset_name")
         first_asset = cw_api.get_asset(w1_id, policy_id, asset_name)
         print(f"\t{first_asset}")
         print("")
@@ -212,7 +212,7 @@ def wallet_demo(
     stake_pools = cw_api.list_stake_pools(int(w1_ada_balance * 1e6))
     print(f"{len(stake_pools)} total stake pools.")
     print(f"First pool in list: {stake_pools[0]}")
-    pool_id = stake_pools[0].get("id")
+    # pool_id = stake_pools[0].get("id")
     # print(f"Delegating {wallet1_name} to stake pool {pool_id}...")
     # cw_api.join_stake_pool(w1_id, default_passphrase, pool_id)
     # time.sleep(10)
@@ -221,7 +221,7 @@ def wallet_demo(
     print("")
 
     print(f"Pool maintenance actions: {cw_api.pool_maintenance_actions()}")
-    print(f"Forcing stake pool garbage collection...")
+    print("Forcing stake pool garbage collection...")
     cw_api.trigger_pool_maintenance("gc_stake_pools")
     print("")
 
@@ -232,8 +232,8 @@ def wallet_demo(
 
 
 if __name__ == "__main__":
-    # mnemonic = generate_mnemonic()
-    # Use fixed testnet wallets so we can work with a nonzero balance
-    w1_seed = "fragile pottery wolf snack wet dolphin wish guard step track second rally panda desk because hollow route carpet ghost worry address ecology frown join"
-    w2_seed = "evoke pull giraffe enhance beach ripple alien pottery beach bubble rail hold finish slice power parade brief rough fame type hungry guilt tail cabbage"
+    # Testnet wallets with a nonzero balance. Never put a recovery phrase in source code:
+    # pass them in the environment instead.
+    w1_seed = os.environ["WALLET1_RECOVERY_PHRASE"]
+    w2_seed = os.environ["WALLET2_RECOVERY_PHRASE"]
     wallet_demo("TestWallet1", w1_seed, "TestWallet2", w2_seed, cleanup=False)

@@ -1,0 +1,14 @@
+{
+    "pools": {
+        "005464e159dff5c5f8cc229e3fb31e638d993fb4c3fd9daeac8cc713": {
+            "stakeGo": 19528739891,
+            "stakeMark": 19528739891,
+            "stakeSet": 19528739891
+        }
+    },
+    "total": {
+        "stakeGo": 1589053944459378,
+        "stakeMark": 1592051386898100,
+        "stakeSet": 1590576856992563
+    }
+}

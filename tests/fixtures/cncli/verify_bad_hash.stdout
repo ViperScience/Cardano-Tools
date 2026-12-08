@@ -1,0 +1,4 @@
+{
+  "errorMessage": "Hash of pool-vrf-vkey(3a22ab7014ed6ddc5587dd706795242d0df08b0a4de8789ea6e9b86d5ef2588b) did not match supplied pool-vrf-vkey-hash(3a22ab7014ed6ddc5587dd706795242d0df08b0a4de8789ea6e9b86d5ef20000)",
+  "status": "error"
+}

@@ -1,7 +1,6 @@
 # Copyright (c) 2022 Viper Science LLC
 
-from typing import Iterable, List, Optional, Tuple, Union
-
+from collections.abc import Iterable
 
 CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
@@ -18,7 +17,7 @@ def bech32_polymod(values: Iterable[int]) -> int:
     return chk
 
 
-def bech32_hrp_expand(hrp: str) -> List[int]:
+def bech32_hrp_expand(hrp: str) -> list[int]:
     """Expand the HRP into values for checksum computation."""
     return [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
 
@@ -28,16 +27,16 @@ def bech32_verify_checksum(hrp: str, data: Iterable[int]) -> bool:
     return bech32_polymod(bech32_hrp_expand(hrp) + list(data)) == 1
 
 
-def bech32_create_checksum(hrp: str, data: Iterable[int]) -> List[int]:
+def bech32_create_checksum(hrp: str, data: Iterable[int]) -> list[int]:
     """Compute the checksum values given HRP and data."""
     values = bech32_hrp_expand(hrp) + list(data)
-    polymod = bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ 1
+    polymod = bech32_polymod([*values, 0, 0, 0, 0, 0, 0]) ^ 1
     return [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
 
 
 def convertbits(
     data: Iterable[int], frombits: int, tobits: int, pad: bool = True
-) -> Optional[List[int]]:
+) -> list[int] | None:
     """General power-of-2 base conversion."""
     acc = 0
     bits = 0
@@ -67,7 +66,7 @@ def bech32_encode(hrp: str, data: Iterable[int]) -> str:
     return hrp + "1" + "".join([CHARSET[d] for d in combined])
 
 
-def bech32_decode(bech: str) -> Union[Tuple[None, None], Tuple[str, List[int]]]:
+def bech32_decode(bech: str) -> tuple[None, None] | tuple[str, list[int]]:
     """Validate a Bech32 string, and determine HRP and data."""
     if (any(ord(x) < 33 or ord(x) > 126 for x in bech)) or (
         bech.lower() != bech and bech.upper() != bech

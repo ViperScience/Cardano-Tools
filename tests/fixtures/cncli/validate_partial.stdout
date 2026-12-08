@@ -1,0 +1,9 @@
+{
+  "block_number": "1233840",
+  "hash": "6ae276a55ce409f1d52ca9bbe8fa089f288a90c2e18076ae121bf9d373595142",
+  "leader_vrf": "00dc082051eb7789f2e150c90c8ee79b056a4e38a7cdba22e0866c11c3665480",
+  "pool_id": "95096da69d3fb64416be72a0c9ce474c72c59da0db19a556dc430abc",
+  "prev_hash": "dfe06802a3637efb86532262cfe85a189be857d6aab52e1d659d823f4f795baa",
+  "slot_number": "35415242",
+  "status": "ok"
+}

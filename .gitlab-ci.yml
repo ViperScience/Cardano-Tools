@@ -1,25 +1,85 @@
-before_script:
-  - python3 --version  # For debugging
-  - python3 -m pip install poetry
-  - poetry install
+# CI runs only unit tests against a fake cardano-cli (tests/fixtures/bin).
+# Tests that need a real node live in tests/integration and are run manually
+# with scripts/integration-test.sh -- never in CI.
 
-# test-windows:
-#   tags:
-#     - cardano-node # cardano-node required to be setup on runner
-#     - windows
-#   script:
-#     - poetry run pytest --cov=. --cov-report term-missing
+stages:
+  - lint
+  - test
+  - build
+  - publish
 
-test-linux:
-  tags:
-    - cardano-node # cardano-node required to be setup on runner
-    - linux 
+variables:
+  UV_VERSION: "0.13"
+  UV_LINK_MODE: copy
+  UV_CACHE_DIR: .uv-cache
+
+default:
+  image: ghcr.io/astral-sh/uv:${UV_VERSION}-python3.13-trixie-slim
+  cache:
+    key:
+      files: [uv.lock]
+    paths: [.uv-cache]
+  after_script:
+    - uv cache prune --ci
+
+lint:
+  stage: lint
   script:
-    - poetry run pytest --cov=. --cov-report term-missing
+    - uv run --frozen ruff check
+    - uv run --frozen ruff format --check
 
-test-testnet:
-  tags:
-    - cardano-node
-    - testnet
+test:
+  stage: test
+  image: ghcr.io/astral-sh/uv:${UV_VERSION}-python${PY}-trixie-slim
+  parallel:
+    matrix:
+      - PY: ["3.10", "3.11", "3.12", "3.13"]
+  variables:
+    UV_PYTHON: ${PY}
   script:
-    - poetry run pytest --cov=. --cov-report term-missing
+    - uv run --frozen --python "$PY" pytest --junitxml=reports/unit.xml
+        --cov=cardano_tools --cov-report=term-missing --cov-report=xml:reports/coverage.xml
+  coverage: '/^TOTAL.+?(\d+(?:\.\d+)?%)$/'
+  artifacts:
+    when: always
+    reports:
+      junit: reports/unit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: reports/coverage.xml
+
+docs:
+  stage: test
+  script:
+    # Same build as Read the Docs: warnings (including broken references) fail.
+    - uv run --frozen --group docs sphinx-build -W --keep-going docs public
+  artifacts:
+    paths: [public/]
+
+build:
+  stage: build
+  script:
+    - uv build
+    # The wheel must install and import on the oldest supported Python.
+    - uv venv --python 3.10 /tmp/wheel-check
+    - uv pip install --python /tmp/wheel-check/bin/python dist/*.whl
+    - /tmp/wheel-check/bin/python -c "import cardano_tools; print(cardano_tools.__version__)"
+  artifacts:
+    paths: [dist/]
+
+# Publishes the build artifacts to PyPI with trusted publishing (OIDC): no
+# token is stored in GitLab. One-time setup: add a GitLab trusted publisher on
+# PyPI for viperscience/cardano-tools, file .gitlab-ci.yml, environment "pypi";
+# and protect the v* tags (Settings > Repository > Protected tags).
+publish:
+  stage: publish
+  needs: [build]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+  environment: pypi
+  id_tokens:
+    PYPI_ID_TOKEN:
+      aud: pypi
+  script:
+    - test "v$(uv version --short)" = "$CI_COMMIT_TAG"  # tag must match the package version
+    - uv publish --trusted-publishing always dist/*

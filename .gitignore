@@ -142,3 +142,13 @@ cython_debug/
 
 # dev
 viper_scripts/
+
+# test reports
+reports/
+
+# Local reference material (e.g. upstream source checkouts)
+.context/
+
+# Sphinx build output
+docs/_build/
+public/

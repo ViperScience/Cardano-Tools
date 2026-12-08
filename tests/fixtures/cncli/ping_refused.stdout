@@ -1,0 +1,6 @@
+{
+  "errorMessage": "Connection refused (os error 111)",
+  "host": "127.0.0.1",
+  "port": 1,
+  "status": "error"
+}

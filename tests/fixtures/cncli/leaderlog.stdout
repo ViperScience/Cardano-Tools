@@ -1,0 +1,16 @@
+{
+  "status": "ok",
+  "epoch": 1504,
+  "epochNonce": "08025012054f9b64c3a7bce8737aa918e026caac6ebe96181c90aa6ded66726f",
+  "consensus": "cpraos",
+  "epochSlots": 0,
+  "epochSlotsIdeal": 0.05,
+  "maxPerformance": 0.0,
+  "poolId": "5ee16c01ff8b53dd44b3fc590205decb463f5edd2c73b62aa3b44fe3",
+  "sigma": 0.000011245968078985573,
+  "activeStake": 20553681077,
+  "totalActiveStake": 1827648890041489,
+  "d": 0.0,
+  "f": 0.05,
+  "assignedSlots": []
+}

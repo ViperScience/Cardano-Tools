@@ -1,454 +1,383 @@
+"""cardano-wallet clients, with HTTP mocked and a fake wallet binary."""
+
+from __future__ import annotations
+
 import json
-import os
-import pdb
-import time
+import stat
+import sys
 
 import pytest
 import requests
 
-from cardano_tools import WalletCLI, WalletHTTP, wallet_tools
+from cardano_tools import WalletCLI, WalletError, WalletHTTP
+
+PASSPHRASE = "correct horse battery staple"
+
+
+class FakeResponse:
+    def __init__(self, status: int, body=None):
+        self.status_code = status
+        self.ok = 200 <= status < 300
+        self.content = b"" if body is None else json.dumps(body).encode()
+        self.text = self.content.decode()
+
+    def json(self):
+        return json.loads(self.text)
 
 
 @pytest.fixture
-def http_api() -> WalletHTTP:
-    return WalletHTTP()
+def http(monkeypatch):
+    """WalletHTTP with requests.request replaced; ``http.calls`` records requests."""
+    responses: list[FakeResponse] = []
+    calls: list[dict] = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append({"method": method, "url": url, **kwargs})
+        return responses.pop(0) if responses else FakeResponse(200, {})
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    client = WalletHTTP("http://wallet", 8090, timeout=5)
+    client.responses = responses
+    client.calls = calls
+    return client
 
 
-@pytest.fixture
-def cli_api() -> WalletCLI:
-    # This fixture requires the cardano-wallet binary to be on the system PATH
-    return WalletCLI(path_to_cli="cardano-wallet")
+def test_get_returns_json_and_uses_timeout(http):
+    http.responses.append(FakeResponse(200, {"network_tip": {"slot_number": 1}}))
+    assert http.get_network_info() == {"network_tip": {"slot_number": 1}}
+    call = http.calls[0]
+    assert (call["method"], call["url"]) == ("GET", "http://wallet:8090/v2/network/information")
+    assert call["timeout"] == 5
 
 
-@pytest.fixture
-def new_mnemonic(cli_api):
-    return cli_api.recovery_phrase_generate()
+def test_http_error_raises_with_code_and_hides_body(http, caplog):
+    http.responses.append(
+        FakeResponse(403, {"code": "wrong_encryption_passphrase", "message": "Nope."})
+    )
+    with pytest.raises(WalletError) as exc_info:
+        http.send_lovelace("w1", "addr_test1...", 1_000_000, PASSPHRASE)
+    err = exc_info.value
+    assert err.status_code == 403
+    assert err.code == "wrong_encryption_passphrase"
+    assert "Nope." in str(err)
+    assert PASSPHRASE not in str(err)
+    assert PASSPHRASE not in caplog.text
 
 
-@pytest.fixture
-def passphrase() -> str:
-    return "$3cur3p@$$ph@$3"
+def test_connection_error_raises(http, monkeypatch):
+    def boom(*a, **k):
+        raise requests.ConnectionError("refused")
+
+    monkeypatch.setattr(requests, "request", boom)
+    with pytest.raises(WalletError, match="refused"):
+        http.get_settings()
 
 
-@pytest.fixture
-def w1_seed() -> str:
-    return "fragile pottery wolf snack wet dolphin wish guard step track second rally panda desk because hollow route carpet ghost worry address ecology frown join"
+def test_non_json_success_body_raises(http):
+    resp = FakeResponse(200)
+    resp.content, resp.text = b"<html>", "<html>"
+    http.responses.append(resp)
+    with pytest.raises(WalletError, match="not JSON"):
+        http.get_settings()
 
 
-@pytest.fixture
-def w1_name() -> str:
-    return "TestWallet1"
+def test_forget_transaction_uses_delete(http):
+    http.responses.append(FakeResponse(204))
+    assert http.forget_transaction("w1", "tx1") is None
+    assert http.calls[0]["method"] == "DELETE"
+    assert http.calls[0]["url"].endswith("/v2/wallets/w1/transactions/tx1")
 
 
-@pytest.fixture
-def w2_seed() -> str:
-    return "evoke pull giraffe enhance beach ripple alien pottery beach bubble rail hold finish slice power parade brief rough fame type hungry guilt tail cabbage"
+def test_update_settings_sends_given_source(http):
+    http.responses.append(FakeResponse(204))
+    http.update_settings("https://smash.example.com")
+    assert http.calls[0]["json"] == {
+        "settings": {"pool_metadata_source": "https://smash.example.com"}
+    }
 
 
-@pytest.fixture
-def w2_name() -> str:
-    return "TestWallet2"
+@pytest.mark.parametrize("flag, expected", [(True, "true"), (False, "false")])
+def test_boolean_query_params_are_lowercase(http, flag, expected):
+    http.get_network_clock(force_ntp_check=flag)
+    http.get_policy_key("w1", hash_format=flag)
+    assert http.calls[0]["params"] == {"forceNtpCheck": expected}
+    assert http.calls[1]["params"] == {"hash": expected}
 
 
-@pytest.fixture
-def wallet1(http_api, passphrase, w1_seed, w1_name) -> dict:
-    # Restore test wallets if they don't already exist
-    if not http_api.get_wallet_by_name(w1_name):
-        http_api.create_wallet(w1_name, w1_seed.split(" "), passphrase)
-    return http_api.get_wallet_by_name(w1_name)
+def test_send_ada_converts_to_integer_lovelace(http):
+    http.responses.append(FakeResponse(202, {"id": "tx1"}))
+    http.send_ada("w1", "addr_test1...", 1.1, PASSPHRASE)
+    amount = http.calls[0]["json"]["payments"][0]["amount"]
+    assert amount == {"quantity": 1_100_000, "unit": "lovelace"}
 
 
-@pytest.fixture
-def w1_id(wallet1) -> str:
-    return wallet1.get("id")
+def test_send_lovelace_wait_confirms(http):
+    http.responses += [
+        FakeResponse(202, {"id": "tx1"}),
+        FakeResponse(200, {"id": "tx1", "status": "in_ledger"}),
+        FakeResponse(200, {"id": "tx1", "status": "in_ledger"}),
+    ]
+    assert http.send_lovelace("w1", "a", 1, PASSPHRASE, wait=True)["status"] == "in_ledger"
 
 
-@pytest.fixture
-def wallet2(http_api, passphrase, w2_seed, w2_name) -> dict:
-    # Restore test wallets if they don't already exist
-    if not http_api.get_wallet_by_name(w2_name):
-        http_api.create_wallet(w2_name, w2_seed.split(" "), passphrase)
-    return http_api.get_wallet_by_name(w2_name)
+def test_confirm_tx_expired_and_timeout(http, monkeypatch):
+    http.responses.append(FakeResponse(200, {"status": "expired"}))
+    assert http.confirm_tx("w1", "tx1") is False
+    http.responses.append(FakeResponse(200, {"status": "pending"}))
+    with pytest.raises(WalletError, match="Timeout"):
+        http.confirm_tx("w1", "tx1", timeout=-1)
 
 
-@pytest.fixture
-def w2_id(wallet2) -> str:
-    return wallet2.get("id")
+def _min_coins(*values):
+    return FakeResponse(
+        202, {"minimum_coins": [{"quantity": v, "unit": "lovelace"} for v in values]}
+    )
 
 
-@pytest.fixture
-def is_testnet(http_api) -> bool:
-    """Returns True if cardano-node is running on the testnet rather than mainnet"""
-    network_info = http_api.get_network_info()
-    return network_info.get("network_info").get("network_id") == "testnet"
+def test_send_tokens_raises_lovelace_to_wallet_minimum(http):
+    http.responses += [_min_coins(1_189_560), FakeResponse(202, {"id": "tx1"})]
+    assets = [{"policy_id": "ab" * 28, "asset_name": "4e4654", "quantity": 1}]
+    http.send_tokens("w1", "a", assets, PASSPHRASE, lovelace_amount=1)
+    fees, send = http.calls
+    assert fees["url"].endswith("/wallets/w1/payment-fees")
+    # The estimate asks with zero ada so the wallet assigns the minimum itself.
+    assert fees["json"]["payments"][0]["amount"]["quantity"] == 0
+    assert fees["json"]["payments"][0]["assets"] == assets
+    assert "passphrase" not in fees["json"]
+    assert send["json"]["payments"][0]["amount"]["quantity"] == 1_189_560
 
 
-@pytest.fixture
-def era(http_api) -> str:
-    network_info = http_api.get_network_info()
-    return network_info.get("node_era")
+def test_send_tokens_keeps_larger_amount(http):
+    http.responses += [_min_coins(1_189_560), FakeResponse(202, {"id": "tx1"})]
+    assets = [{"policy_id": "ab" * 28, "asset_name": "4e4654", "quantity": 1}]
+    http.send_tokens("w1", "a", assets, PASSPHRASE, lovelace_amount=5_000_000)
+    assert http.calls[1]["json"]["payments"][0]["amount"]["quantity"] == 5_000_000
 
 
-@pytest.fixture
-def wallets_have_ada(wallet1, wallet2) -> bool:
-    if (
-        wallet1.get("balance").get("total").get("quantity") > 10
-        and wallet2.get("balance").get("total").get("quantity") > 10
-    ):
-        return True
-    return False
+def test_send_batch_raises_each_payment_and_keeps_callers_list(http):
+    http.responses += [_min_coins(969_750, 1_189_560), FakeResponse(202, {"id": "tx1"})]
+    payments = [
+        {"address": "a", "amount": {"quantity": 1, "unit": "lovelace"}},
+        {"address": "b", "amount": {"quantity": 9_000_000, "unit": "lovelace"}},
+    ]
+    http.send_batch_tx("w1", payments, PASSPHRASE)
+    assert payments[0]["amount"]["quantity"] == 1  # caller's list not modified
+    sent = http.calls[1]["json"]["payments"]
+    assert [p["amount"]["quantity"] for p in sent] == [969_750, 9_000_000]
 
 
-@pytest.fixture
-def wallets_have_tokens(wallet1, wallet2) -> bool:
-    if (
-        len(wallet1.get("assets").get("available")) > 0
-        and len(wallet2.get("assets").get("available")) > 0
-    ):
-        return True
-    return False
+def test_minimum_coins(http):
+    http.responses.append(_min_coins(969_750))
+    payment = {"address": "a", "amount": {"quantity": 7, "unit": "lovelace"}}
+    assert http.minimum_coins("w1", [payment]) == [969_750]
+    assert payment["amount"]["quantity"] == 7
 
 
-# Custom pytest decorator to only run these tests if the host has cardano-wallet running
-def wallet_server_exists():
-    try:
-        requests.get("http://localhost:8090/v2/network/information")
-    except:
-        return False
-    return True
+@pytest.mark.parametrize(
+    "drep",
+    ["abstain", "no_confidence", "drep1wqaz0q0zhtxlgn0ewssevn2mrtm30fgh2g7hr7z9rj5856457mm",
+     "drep_vkh15k6929drl7xt0spvudgcxndryn4kmlzpk4meed0xhqe254czjh2"],
+)  # fmt: skip
+def test_join_drep(http, drep):
+    http.responses.append(FakeResponse(202, {"id": "tx1"}))
+    assert http.join_drep("w1", PASSPHRASE, drep) == {"id": "tx1"}
+    call = http.calls[0]
+    assert (call["method"], call["url"]) == (
+        "PUT",
+        f"http://wallet:8090/v2/dreps/{drep}/wallets/w1",
+    )
+    assert call["json"] == {"passphrase": PASSPHRASE}
 
 
-wallet_running = pytest.mark.skipif(
-    not wallet_server_exists(),
-    reason="These tests require cardano-wallet to be running",
+@pytest.mark.parametrize("drep", ["", "pool1abc", "abstain/../x", "yes"])
+def test_join_drep_rejects_invalid(http, drep):
+    with pytest.raises(ValueError):
+        http.join_drep("w1", PASSPHRASE, drep)
+    assert http.calls == []
+
+
+def test_get_wallet_by_name(http):
+    http.responses.append(FakeResponse(200, [{"name": "Alice", "id": "1"}]))
+    assert http.get_wallet_by_name("alice") == {"name": "Alice", "id": "1"}
+    http.responses.append(FakeResponse(200, []))
+    assert http.get_wallet_by_name("bob") == {}
+
+
+def test_get_balance(http):
+    http.responses.append(
+        FakeResponse(200, {"balance": {"total": {"quantity": 5}}, "assets": {"total": []}})
+    )
+    assert http.get_balance("w1") == ({"quantity": 5}, [])
+
+
+def test_get_addresses(http):
+    http.responses.append(FakeResponse(200, [{"id": "addr1"}, {"id": "addr2"}]))
+    assert http.get_addresses("w1") == ["addr1", "addr2"]
+
+
+def test_create_wallet_omits_empty_second_factor(http):
+    http.create_wallet("w", ["word"] * 24, PASSPHRASE)
+    assert "mnemonic_second_factor" not in http.calls[0]["json"]
+
+
+@pytest.mark.parametrize(
+    "method, args, verb, path",
+    [
+        ("get_settings", (), "GET", "settings"),
+        ("get_smash_health", (), "GET", "smash/health"),
+        ("get_network_params", (), "GET", "network/parameters"),
+        ("get_latest_block_header", (), "GET", "blocks/latest/header"),
+        ("create_wallet_from_key", ("n", "xpub"), "POST", "wallets"),
+        ("rename_wallet", ("w1", "n"), "PUT", "wallets/w1"),
+        ("update_passphrase", ("w1", "a", "b"), "PUT", "wallets/w1/passphrase"),
+        ("delete_wallet", ("w1",), "DELETE", "wallets/w1"),
+        ("get_all_wallets", (), "GET", "wallets"),
+        ("get_wallet", ("w1",), "GET", "wallets/w1"),
+        ("get_utxo_stats", ("w1",), "GET", "wallets/w1/statistics/utxos"),
+        ("get_utxo_snapshot", ("w1",), "GET", "wallets/w1/utxo"),
+        ("inspect_address", ("a1",), "GET", "addresses/a1"),
+        ("get_transaction", ("w1", "t1"), "GET", "wallets/w1/transactions/t1"),
+        ("get_transactions", ("w1",), "GET", "wallets/w1/transactions"),
+        ("get_assets", ("w1",), "GET", "wallets/w1/assets"),
+        ("get_asset", ("w1", "p1", "n1"), "GET", "wallets/w1/assets/p1/n1"),
+        ("get_asset", ("w1", "p1"), "GET", "wallets/w1/assets/p1"),
+        ("estimate_tx_fee", ("w1", "a", 1), "POST", "wallets/w1/payment-fees"),
+        ("construct_transaction", ("w1", {}), "POST", "wallets/w1/transactions-construct"),
+        ("sign_transaction", ("w1", "p", "tx"), "POST", "wallets/w1/transactions-sign"),
+        ("decode_transaction", ("w1", "tx"), "POST", "wallets/w1/transactions-decode"),
+        ("submit_transaction", ("w1", "tx"), "POST", "wallets/w1/transactions-submit"),
+        ("create_migration_plan", ("w1", ["a"]), "POST", "wallets/w1/migrations/plan"),
+        ("migrate_wallet", ("w1", "p", ["a"]), "POST", "wallets/w1/migrations"),
+        ("list_stake_keys", ("w1",), "GET", "wallets/w1/stake-keys"),
+        ("list_stake_pools", (1,), "GET", "stake-pools"),
+        ("pool_maintenance_actions", (), "GET", "stake-pools/maintenance-actions"),
+        ("trigger_pool_maintenance", ("gc",), "POST", "stake-pools/maintenance-actions"),
+        ("estimate_delegation_fee", ("w1",), "GET", "wallets/w1/delegation-fees"),
+        ("join_stake_pool", ("w1", "p", "pool1"), "PUT", "stake-pools/pool1/wallets/w1"),
+        ("quit_staking", ("w1", "p"), "DELETE", "stake-pools/*/wallets/w1"),
+        ("create_account_public_key", ("w1", "0H", "p"), "POST", "wallets/w1/keys/0H"),
+        ("get_account_public_key", ("w1",), "GET", "wallets/w1/keys"),
+        ("get_public_key", ("w1", "utxo_external", "0"), "GET", "wallets/w1/keys/utxo_external/0"),
+        ("create_policy_id", ("w1", "cosigner#0"), "POST", "wallets/w1/policy-id"),
+        ("create_policy_key", ("w1", "p"), "POST", "wallets/w1/policy-key"),
+    ],
 )
+def test_endpoints(http, method, args, verb, path):
+    getattr(http, method)(*args)
+    assert http.calls[0]["method"] == verb
+    assert http.calls[0]["url"] == f"http://wallet:8090/v2/{path}"
 
 
-@wallet_running
-class TestWalletTools:
-    # Wallets tests
-    def test_create_wallet(self, wallet1, w1_name, wallet2, w2_name):
-        # We've already tested this function in the fixture
-        assert wallet1.get("name") == w1_name
-        assert wallet2.get("name") == w2_name
+# ---- CLI -------------------------------------------------------------------------
+@pytest.fixture
+def wallet_bin(tmp_path):
+    """A fake cardano-wallet that echoes its argv as JSON (exit 1 if argv has 'fail')."""
+    script = tmp_path / "fake_wallet.py"
+    script.write_text(
+        "import json, sys\n"
+        "if 'fail' in sys.argv:\n"
+        "    sys.stderr.write('\\nno_such_wallet: gone\\n'); sys.exit(1)\n"
+        "print(json.dumps({'argv': sys.argv[1:], 'name': 'Alice',\n"
+        "                  'balance': {'total': {'quantity': 2500000}}}))\n"
+    )
+    wrapper = tmp_path / "bin dir" / "cardano-wallet"
+    wrapper.parent.mkdir()
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+    return wrapper
 
-    def test_create_wallet_from_key(self, http_api):
-        pytest.skip()
 
-    def test_rename_wallet(self, http_api, wallet1, w1_name, w1_id):
-        new_name = "Changed Name"
-        updated_w1 = http_api.rename_wallet(w1_id, new_name)
-        assert updated_w1.get("name") == new_name
-        # Change back to old name
-        updated_w1 = http_api.rename_wallet(w1_id, w1_name)
+def test_cli_commands_are_argv_lists_with_port(wallet_bin):
+    cli = WalletCLI(wallet_bin, port=9000)
+    out = cli.get_wallet("id with space")
+    assert out["argv"] == ["wallet", "get", "--port", "9000", "id with space"]
+    assert cli.get_balance("w1") == 2.5
+    assert cli.get_utxo_stats("w1")["argv"][:2] == ["wallet", "utxo"]
+    assert cli.get_utxo_snapshot("w1")["argv"][:2] == ["wallet", "utxo-snapshot"]
+    assert cli.create_wallet_from_key("n", "xpub")["argv"][-2:] == ["n", "xpub"]
+    assert cli.get_all_wallets()["argv"] == ["wallet", "list", "--port", "9000"]
+    cli.delete_wallet("w1")
 
-    def test_update_passphrase(self, http_api, passphrase, w1_id):
-        new_passphrase = "This Is A New Passphrase 12345"
-        updated_w1 = http_api.update_passphrase(w1_id, passphrase, new_passphrase)
-        assert updated_w1
-        # Change back to original passphrase
-        updated_w1 = http_api.update_passphrase(w1_id, new_passphrase, passphrase)
 
-    def test_delete_wallet(self, http_api, new_mnemonic, w1_id):
-        # Create a new wallet for us to delete
-        http_api.create_wallet("TempWallet", new_mnemonic.split(" "), "passphrase")
-        temp_wallet = http_api.get_wallet_by_name("TempWallet")
-        assert temp_wallet.get("id") != {}
-        http_api.delete_wallet(temp_wallet.get("id"))
-        assert http_api.get_wallet(temp_wallet.get("id")) == {}
+def test_cli_failure_raises(wallet_bin):
+    with pytest.raises(WalletError, match="no_such_wallet"):
+        WalletCLI(wallet_bin).delete_wallet("fail")
 
-    def test_get_all_wallets(self, http_api):
-        wallets = http_api.get_all_wallets()
-        assert len(wallets) >= 2
 
-    def test_get_wallet(self, http_api, wallet1, w1_id):
-        w1_by_id = http_api.get_wallet(w1_id)
-        assert w1_by_id.get("id") == w1_id
+def test_cli_recovery_phrase(wallet_bin):
+    assert "recovery-phrase" in WalletCLI(wallet_bin).recovery_phrase_generate(15)
 
-    def test_get_wallet_by_name(self, http_api, wallet1, w1_name):
-        w1_by_name = http_api.get_wallet_by_name(w1_name)
-        assert w1_by_name == wallet1
 
-    def test_get_balance(self, http_api, w1_id):
-        lovelace_balance_dict, token_balance = http_api.get_balance(w1_id)
-        ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        assert isinstance(ada_balance, float)
-        assert isinstance(token_balance, list)
+def test_cli_missing_binary_raises(tmp_path):
+    with pytest.raises(WalletError):
+        WalletCLI(tmp_path / "nope").get_all_wallets()
 
-    def test_get_utxo_stats(self, http_api, w1_id):
-        stats = http_api.get_utxo_stats(w1_id)
-        assert stats.get("distribution")
 
-    def test_get_utxo_snapshot(self, http_api, w1_id):
-        snapshot = http_api.get_utxo_snapshot(w1_id)
-        assert snapshot.get("entries")
+def test_cli_create_wallet_failure_hides_secrets(tmp_path):
+    """The prompts never appear; the error must not leak the phrase or passphrase."""
+    script = tmp_path / "w.sh"
+    script.write_text("#!/bin/sh\necho 'Please enter the 24 recovery phrase:'\nread x\nexit 1\n")
+    script.chmod(0o755)
+    phrase = "abandon " * 23 + "art"
+    with pytest.raises(WalletError) as exc_info:
+        WalletCLI(script).create_wallet("w", phrase, PASSPHRASE)
+    assert phrase not in str(exc_info.value)
+    assert PASSPHRASE not in str(exc_info.value)
+    assert "second factor" in str(exc_info.value)
 
-    # Assets tests
-    def test_get_assets(self, wallets_have_tokens, http_api, w1_id):
-        if not wallets_have_tokens:
-            pytest.skip(reason="No tokens in test wallets.")
-        for token in http_api.get_assets(w1_id):
-            assert isinstance(token.get("policy_id"), str)
-            assert isinstance(token.get("asset_name"), str)
 
-    def test_get_asset(self, wallets_have_tokens, http_api, w1_id):
-        if not wallets_have_tokens:
-            pytest.skip(reason="No tokens in test wallets.")
-        # Get first token in wallet
-        tokens = http_api.get_assets(w1_id)
-        token = tokens[0]
-        test_token = http_api.get_asset(w1_id, token.get("policy_id"), token.get("asset_name"))
-        assert test_token.get("policy_id") == token.get("policy_id")
-        assert test_token.get("asset_name") == token.get("asset_name")
+def test_cli_create_wallet_success(tmp_path):
+    script = tmp_path / "w.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        "echo 'Please enter the 24 recovery phrase:'; read a\n"
+        "echo 'Please enter a 9-12 word second factor:'; read b\n"
+        "echo 'Please enter a passphrase:'; read c\n"
+        "echo 'Enter the passphrase a second time:'; read d\n"
+        "echo 'Ok.'\n"
+    )
+    script.chmod(0o755)
+    WalletCLI(script).create_wallet("w", "abandon art", PASSPHRASE)
 
-    # Addresses tests
-    def test_get_addresses(self, http_api, w1_id):
-        addrs = http_api.get_addresses(w1_id)
-        assert len(addrs) > 0
-        assert isinstance(addrs[0], str)
-        assert addrs[0].startswith("addr")
 
-    def test_inspect_address(self, http_api, w1_id):
-        addr = http_api.get_addresses(w1_id)[0]
-        inspect = http_api.inspect_address(addr)
-        assert isinstance(inspect.get("spending_key_hash"), str)
-        assert isinstance(inspect.get("address_style"), str)
-        assert isinstance(inspect.get("address_type"), int)
+def _recording_wallet_script(tmp_path):
+    log = tmp_path / "argv"
+    script = tmp_path / "w.sh"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$@" > "{log}"\n'
+        "echo 'Please enter the 15-24 word recovery phrase:'; read a\n"
+        "echo 'Please enter a 9-12 word second factor:'; read b\n"
+        "echo 'Please enter a passphrase:'; read c\n"
+        "echo 'Enter the passphrase a second time:'; read d\n"
+        "echo 'Ok.'\n"
+    )
+    script.chmod(0o755)
+    return script, log
 
-    def test_get_transaction(self, http_api, w1_id):
-        txs = http_api.get_transactions(w1_id)
-        assert len(txs) > 0
-        assert isinstance(txs[0].get("id"), str)
-        tx = http_api.get_transaction(w1_id, txs[0].get("id"))
-        assert tx == txs[0]
 
-    def test_get_transactions(self, http_api, w1_id):
-        txs = http_api.get_transactions(w1_id)
-        assert len(txs) > 0
-        assert isinstance(txs[0].get("id"), str)
+@pytest.mark.parametrize("mode", ["from-genesis", "from-tip"])
+def test_cli_create_wallet_passes_restoration_mode(tmp_path, mode):
+    """cardano-wallet v2026-10-07 requires the restoration mode right after
+    ``from-recovery-phrase`` (lib/application/.../CLI.hs, restorationModeOption)."""
+    script, log = _recording_wallet_script(tmp_path)
+    WalletCLI(script, port=9000).create_wallet("my w", "abandon art", PASSPHRASE,
+                                                restoration_mode=mode)  # fmt: skip
+    assert log.read_text().splitlines() == [
+        "wallet", "create", "from-recovery-phrase", mode,
+        "--port", "9000", "--address-pool-gap", "20", "my w",
+    ]  # fmt: skip
 
-    def test_forget_transaction(self, http_api, w1_id):
-        """Note: This function cannot be tested reliably.
-        forget_transaction tries to forget a pending transaction.
-        For this test, we'll just make sure the function runs on an
-        existing transaction"""
-        tx = http_api.get_transactions(w1_id)[0]
-        http_api.forget_transaction(w1_id, tx.get("id"))
-        assert True
 
-    def test_confirm_tx(self, http_api, w1_id):
-        tx = http_api.get_transactions(w1_id)[0]
-        assert http_api.confirm_tx(w1_id, tx.get("id"))
+def test_cli_create_wallet_rejects_unknown_restoration_mode(tmp_path):
+    script, log = _recording_wallet_script(tmp_path)
+    with pytest.raises(ValueError):
+        WalletCLI(script).create_wallet("w", "abandon art", PASSPHRASE, restoration_mode="x")
+    assert not log.exists()
 
-    # Transactions tests
-    def test_estimate_tx_fee(self, wallets_have_ada, http_api, w1_id, w2_id):
-        if not wallets_have_ada:
-            pytest.skip(reason="Wallets must have an ada balance")
-        addr = http_api.get_addresses(w2_id)[0]
-        result = http_api.estimate_tx_fee(w1_id, addr, 10e6)
-        fee = result.get("estimated_max").get("quantity")
-        assert 150000 < fee < 200000
 
-    def test_send_lovelace(self, wallets_have_ada, http_api, w1_id, w2_id, passphrase):
-        if not wallets_have_ada:
-            pytest.skip(reason="Wallets must have an ada balance")
-        addr = http_api.get_addresses(w2_id)[0]
-        lovelace_balance_dict, token_balance = http_api.get_balance(w2_id)
-        orig_ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        # Send 1 ada from wallet 1 to wallet 2
-        http_api.send_lovelace(w1_id, addr, 1e6, passphrase, wait=True)
-        lovelace_balance_dict, token_balance = http_api.get_balance(w2_id)
-        new_ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        assert int(new_ada_balance - orig_ada_balance) == 1
-
-    def test_send_ada(self, wallets_have_ada, http_api, w1_id, w2_id, passphrase):
-        if not wallets_have_ada:
-            pytest.skip(reason="Wallets must have an ada balance")
-        addr = http_api.get_addresses(w2_id)[0]
-        lovelace_balance_dict, token_balance = http_api.get_balance(w2_id)
-        orig_ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        # Send 1 ada from wallet 1 to wallet 2
-        http_api.send_ada(w1_id, addr, 1, passphrase, wait=True)
-        lovelace_balance_dict, token_balance = http_api.get_balance(w2_id)
-        new_ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        assert int(new_ada_balance - orig_ada_balance) == 1
-
-    def test_send_tokens(self, wallets_have_tokens, http_api, w1_id, w2_id, passphrase):
-        if not wallets_have_tokens:
-            pytest.skip(reason="Wallets must have an token balance")
-        # TODO: Need to mint tokens to test with
-        assert False
-
-    def test_send_batch_tx(self, wallets_have_ada, http_api, w1_id, w2_id, passphrase):
-        if not wallets_have_ada:
-            pytest.skip(reason="Wallets must have an ada balance")
-        addr1 = http_api.get_addresses(w1_id)[0]
-        addr2 = http_api.get_addresses(w1_id)[1]
-        lovelace_balance_dict, token_balance = http_api.get_balance(w1_id)
-        orig_ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        # Send 2 ada from wallet 2 to wallet 1
-        payments = [
-            {"address": addr1, "amount": {"quantity": 1e6, "unit": "lovelace"}},
-            {"address": addr2, "amount": {"quantity": 1e6, "unit": "lovelace"}},
-        ]
-        http_api.send_batch_tx(w2_id, payments, passphrase, wait=True)
-        lovelace_balance_dict, token_balance = http_api.get_balance(w1_id)
-        new_ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        assert int(new_ada_balance - orig_ada_balance) == 2
-
-    # Transactions (new) tests
-    def test_new_transactions(self, wallets_have_ada, http_api, w1_id, w2_id, passphrase):
-        if not wallets_have_ada:
-            pytest.skip(reason="Wallets must have an ada balance")
-        addr = http_api.get_addresses(w2_id)[0]
-        payload = json.loads(
-            f"""{{
-                "payments": [
-                    {{
-                        "address": "{addr}",
-                        "amount": {{
-                            "quantity": 1e6,
-                            "unit": "lovelace"
-                        }}
-                    }}
-                ],
-                "withdrawal": "self",
-                "validity_interval": {{
-                    "invalid_hereafter": {{
-                        "quantity": 3600,
-                        "unit": "second"
-                    }}
-                }},
-                "encoding": "base16"
-            }}"""
-        )
-        # Test construct_transaction
-        tx = http_api.construct_transaction(w1_id, payload)
-        encoded_tx = tx.get("transaction")
-        assert isinstance(encoded_tx, str)
-        # Test sign_transaction
-        signed_tx = http_api.sign_transaction(w1_id, passphrase, encoded_tx)
-        assert isinstance(signed_tx.get("transaction"), str)
-        # Test decode_transaction
-        decoded_tx = http_api.decode_transaction(w1_id, signed_tx.get("transaction"))
-        assert decoded_tx.get("outputs")[0].get("address") == addr
-        tx_id = decoded_tx.get("id")
-        # Test submit_transaction
-        lovelace_balance_dict, token_balance = http_api.get_balance(w2_id)
-        orig_ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        tx_output = http_api.submit_transaction(w1_id, signed_tx.get("transaction"))
-        http_api.confirm_tx(w1_id, tx_id)
-        lovelace_balance_dict, token_balance = http_api.get_balance(w2_id)
-        new_ada_balance = lovelace_balance_dict.get("quantity") / 1e6
-        assert int(new_ada_balance - orig_ada_balance) == 1
-
-    # Migrations tests
-    def test_create_migration_plan(self, wallets_have_ada, http_api, w1_id, w2_id):
-        if not wallets_have_ada:
-            pytest.skip(reason="Wallets must have an ada balance")
-        addr = http_api.get_addresses(w2_id)[0]
-        migration_plan = http_api.create_migration_plan(w1_id, [addr])
-        assert migration_plan.get("selections")[0].get("outputs")[0].get("address") == addr
-
-    # Stake Pools tests
-    def test_list_stake_keys(self, http_api, w1_id):
-        stake_keys = http_api.list_stake_keys(w1_id)
-        assert isinstance(stake_keys, dict)
-        assert isinstance(stake_keys.get("ours"), list)
-
-    def test_list_stake_pools(self, http_api):
-        stake_pools = http_api.list_stake_pools(int(1000e6))
-        assert isinstance(stake_pools, list)
-        assert isinstance(stake_pools[0], dict)
-
-    def test_pool_maintenance_actions(self, http_api):
-        actions = http_api.pool_maintenance_actions()
-        assert isinstance(actions, dict)
-        assert isinstance(actions.get("gc_stake_pools"), dict)
-
-    def test_trigger_pool_maintenance(self, http_api):
-        http_api.trigger_pool_maintenance("gc_stake_pools")
-        assert True
-
-    def test_estimate_delegation_fee(self, http_api, w1_id):
-        est_fee = http_api.estimate_delegation_fee(w1_id)
-        assert isinstance(est_fee, dict)
-        assert 150000 < est_fee.get("estimated_min").get("quantity") < 200000
-
-    def test_join_stake_pool(self, wallets_have_ada, http_api, w1_id, passphrase):
-        if not wallets_have_ada:
-            pytest.skip(reason="Wallets must have an ada balance")
-        stake_pools = http_api.list_stake_pools(int(1000e6))
-        pool_id = stake_pools[0].get("id")
-        http_api.join_stake_pool(w1_id, passphrase, pool_id)
-        time.sleep(60)
-        stake_keys = http_api.list_stake_keys(w1_id)
-        assert stake_keys.get("ours")[0].get("delegation").get("next")[0].get("target") == pool_id
-
-    def test_quit_staking(self, wallets_have_ada, http_api, w1_id, passphrase):
-        if not wallets_have_ada:
-            pytest.skip(reason="Wallets must have an ada balance")
-        http_api.quit_staking(w1_id, passphrase)
-        time.sleep(60)
-        stake_keys = http_api.list_stake_keys(w1_id)
-        assert stake_keys.get("ours")[0].get("delegation").get("next")[0].get("target") == None
-
-    # Keys tests
-    def test_create_account_public_key(self, http_api, w1_id, passphrase):
-        acct_pubkey = http_api.create_account_public_key(w1_id, "1852H", passphrase)
-        assert isinstance(acct_pubkey, str)
-        assert acct_pubkey.startswith("acct_vk1")
-
-    def test_get_account_public_key(self, http_api, w1_id):
-        acct_pubkey = http_api.get_account_public_key(w1_id)
-        assert isinstance(acct_pubkey, str)
-        assert acct_pubkey.startswith("acct_vk1")
-
-    def test_get_public_key(self, http_api, w1_id):
-        utxo_soft_key = http_api.get_public_key(w1_id, "utxo_external", "0")
-        assert isinstance(utxo_soft_key, str)
-        assert utxo_soft_key.startswith("addr_vk1")
-
-    def test_create_policy_id(self, http_api, w1_id):
-        policy_id = http_api.create_policy_id(w1_id, "cosigner#0")
-        assert isinstance(policy_id, dict)
-        assert isinstance(policy_id.get("policy_id"), str)
-
-    def test_create_policy_key(self, http_api, w1_id, passphrase):
-        policy_key = http_api.create_policy_key(w1_id, passphrase)
-        assert isinstance(policy_key, str)
-        assert policy_key.startswith("policy_vk1")
-
-    # Utils tests
-    def test_get_smash_health(self, http_api):
-        health = http_api.get_smash_health()
-        assert isinstance(health.get("health"), str)
-
-    # Network tests
-    def test_get_network_info(self, http_api):
-        info = http_api.get_network_info()
-        assert isinstance(info.get("network_info"), dict)
-
-    def test_get_network_clock(self, http_api):
-        clock = http_api.get_network_clock()
-        assert isinstance(clock.get("status"), str)
-
-    def test_get_network_params(self, http_api):
-        params = http_api.get_network_params()
-        assert isinstance(params.get("genesis_block_hash"), str)
-
-    # Settings tests
-    def test_get_settings(self, http_api):
-        settings = http_api.get_settings()
-        assert isinstance(settings.get("pool_metadata_source"), str)
-
-    def test_update_settings(self, http_api):
-        smash_source = "direct"
-        http_api.update_settings(smash_source)
-        new_settings = http_api.get_settings()
-        assert new_settings.get("pool_metadata_source") == smash_source
-
-    # Node tests
-    def test_get_latest_block_header(self, http_api):
-        block_header = http_api.get_latest_block_header()
-        pytest.skip(reason="This endpoint doesn't exist in the current cardano-wallet release")
+def test_create_wallet_restoration_mode(http):
+    http.create_wallet("w", ["word"] * 24, PASSPHRASE, restoration_mode="from_tip")
+    assert http.calls[0]["json"]["restoration_mode"] == "from_tip"
+    with pytest.raises(ValueError):
+        http.create_wallet("w", ["word"] * 24, PASSPHRASE, restoration_mode="tip")
