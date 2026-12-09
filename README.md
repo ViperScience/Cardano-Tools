@@ -23,6 +23,7 @@ Each release is tested against the versions in its row.
 <!-- compatibility-table-start -->
 | cardano-tools | cardano-node | cardano-cli | cncli | cardano-wallet | Python |
 |---|---|---|---|---|---|
+| 3.1.0 | 11.1.3 | 11.2.3.0 | 6.8.3 ¹ | v2026-10-07 | 3.10 – 3.13 |
 | 3.0.0 | 11.1.3 | 11.2.3.0 | 6.8.3 ¹ | v2026-10-07 | 3.10 – 3.13 |
 
 ¹ cncli 6.8.3 `pool-stake` and `snapshot` fail against cardano-node 11.1.3,

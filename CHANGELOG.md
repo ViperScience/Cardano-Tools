@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.1.0 — unreleased
+## 3.1.0 — 2026-12-09
 
 ### Added
 
@@ -11,6 +11,11 @@
   `subprocess.PIPE` or an open file instead of a log file, and add environment
   variables for the child (for example `NO_COLOR=1`). `log_file` and `stdout`
   together raise `ValueError`. Existing calls behave as before.
+
+Release gate (2026-12-09, preview, transactions enabled): 39 passed, 1 skipped,
+2 expected failures (same as 3.0.0). `start_sync(stdout=PIPE, env={"NO_COLOR": "1"})`
+was also run against a preprod node for 3 minutes. Tested versions are unchanged
+from 3.0.0.
 
 ## 3.0.0 — 2026-12-07
 
