@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.1.0 — unreleased
+
+### Added
+
+- `Cncli.sync_argv(host, port=3001, *, resolve=True, service=True)`: the full
+  `cncli sync` command line (binary first) that `sync()` and `start_sync()` run,
+  for callers that supervise cncli themselves.
+- `Cncli.start_sync(..., stdout=..., env=...)`: send cncli's output to
+  `subprocess.PIPE` or an open file instead of a log file, and add environment
+  variables for the child (for example `NO_COLOR=1`). `log_file` and `stdout`
+  together raise `ValueError`. Existing calls behave as before.
+
 ## 3.0.0 — 2026-12-07
 
 Tested against **cardano-node 11.1.3** and **cardano-cli 11.2.3.0** (the CLI

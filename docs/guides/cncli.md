@@ -37,6 +37,21 @@ cncli.status()  # raises CncliDbNotSynced while behind
 cncli.is_synced()  # True / False
 ```
 
+To run cncli under your own supervisor, read its output as it arrives:
+
+```python
+import subprocess
+
+proc = cncli.start_sync("127.0.0.1", 3001, stdout=subprocess.PIPE, env={"NO_COLOR": "1"})
+for line in proc.stdout:  # stdout and stderr together; keep reading
+    print(line.decode().rstrip())
+```
+
+`env` is added to the current environment (cncli colours its log even when the
+output is not a terminal). `cncli.sync_argv(host, port)` returns the exact
+command line `start_sync` runs, binary first (`service=False` adds
+`--no-service`, as `sync` does), if you start the process yourself.
+
 The Shelley genesis hash cncli needs is computed from the genesis file. Run one
 sync per database; if a `cncli sync` service already owns the database, only
 read from it.

@@ -285,6 +285,75 @@ def test_start_sync_returns_process(cncli, fake_cncli, tmp_path):
     assert "syncing" in log.read_text()
 
 
+@pytest.mark.parametrize("network, magic", [("--mainnet", "764824073"), ("--testnet-magic 1", "1")])
+@pytest.mark.parametrize("use_redb", [False, True])
+@pytest.mark.parametrize("resolve, host", [(True, "192.0.2.7"), (False, "relay.example")])
+def test_sync_argv_is_what_start_sync_runs(monkeypatch, fake_cncli, tmp_path, network, magic, use_redb,
+                                           resolve, host):  # fmt: skip
+    fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.7", 0))]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: fake_dns)
+    fake_cncli.on("sync")
+    c = Cncli(fake_cncli.path, tmp_path / "db", None, SHELLEY_GENESIS, network=network,
+              use_redb=use_redb, check_version=False)  # fmt: skip
+    argv = c.sync_argv("relay.example", 4001, resolve=resolve)
+    assert argv[0] == c.cli
+    assert arg(argv, "--host") == host
+    assert arg(argv, "--network-magic") == magic
+    assert arg(argv, "--shelley-genesis-hash") == PREPROD_GENESIS_HASH
+    assert ("--use-redb" in argv) is use_redb
+    assert "--no-service" not in argv
+    assert c.start_sync("relay.example", 4001, resolve=resolve).wait(timeout=30) == 0
+    assert fake_cncli.argvs()[0] == argv[1:]
+    # sync() runs the same command with --no-service
+    c.sync("relay.example", 4001, resolve=resolve)
+    assert fake_cncli.argvs()[1] == [*argv[1:], "--no-service"]
+    assert c.sync_argv("relay.example", 4001, resolve=resolve, service=False) == [
+        *argv,
+        "--no-service",
+    ]
+
+
+def test_start_sync_pipes_output(cncli, fake_cncli):
+    import subprocess
+
+    fake_cncli.on("sync", stdout="line one\nline two\n")
+    proc = cncli.start_sync("127.0.0.1", 4001, stdout=subprocess.PIPE)
+    lines = proc.stdout.read().decode().splitlines()
+    proc.stdout.close()
+    assert proc.wait(timeout=30) == 0
+    assert lines == ["line one", "line two"]
+
+
+def test_start_sync_env_is_added_to_the_environment(cncli, fake_cncli, monkeypatch):
+    import subprocess
+
+    seen = {}
+    real_popen = subprocess.Popen
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    monkeypatch.setenv("CT_TEST_KEEP", "yes")
+    fake_cncli.on("sync")
+    cncli.start_sync("127.0.0.1", 4001, env={"NO_COLOR": "1"}).wait(timeout=30)
+    assert seen["env"]["NO_COLOR"] == "1"
+    assert seen["env"]["CT_TEST_KEEP"] == "yes"  # the rest of the environment is kept
+    assert seen["stderr"] == subprocess.STDOUT
+    seen.clear()
+    cncli.start_sync("127.0.0.1", 4001).wait(timeout=30)
+    assert seen["env"] is None  # inherited unchanged
+
+
+def test_start_sync_log_file_and_stdout_conflict(cncli, fake_cncli, tmp_path):
+    import subprocess
+
+    with pytest.raises(ValueError, match="not both"):
+        cncli.start_sync("127.0.0.1", log_file=tmp_path / "x.log", stdout=subprocess.PIPE)
+    assert fake_cncli.calls() == []
+
+
 # ---- nonce, validate ----------------------------------------------------------
 def test_nonce_not_synced(cncli, fake_cncli):
     fake_cncli.on("nonce", fixture="nonce_syncing")

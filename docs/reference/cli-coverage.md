@@ -137,7 +137,7 @@ All new in 3.0. Unit tests replay real cncli output from `tests/fixtures/cncli`.
 |---|---|---|---|---|
 | `version` | `--version` | ok | `test_version*` | `test_version` |
 | `ping` | `ping --host --port --network-magic --timeout-seconds` | ok; host names resolved in Python (cncli segfaults on remote names) | `test_ping*`, `test_host_names_resolved_in_python` | `test_ping*` |
-| `sync` / `start_sync` | `sync --host --port --network-magic --shelley-genesis-hash --db [--use-redb] [--no-service]` | ok; genesis hash computed from the file. Preview from genesis fails in cncli 6.8.3 | `test_sync_*`, `test_start_sync_returns_process` | `synced` fixture |
+| `sync` / `start_sync` / `sync_argv` | `sync --host --port --network-magic --shelley-genesis-hash --db [--use-redb] [--no-service]` | ok; genesis hash computed from the file. Preview from genesis fails in cncli 6.8.3 | `test_sync_*`, `test_start_sync_*` | `synced` fixture |
 | `status` / `is_synced` | `status --db --byron-genesis --shelley-genesis` | ok; `CncliDbNotSynced` when behind | `test_status_ok`, `test_not_synced_*` | `synced` fixture |
 | `nonce` | `nonce ... --ledger-set \| --epoch` | ok | `test_nonce*` | `test_nonce` |
 | `leaderlog` | `leaderlog ... --pool-id --pool-vrf-skey --pool-stake --active-stake --tz` | ok; bech32 → hex, key on stdin, UTC; stake from `pool-stake` with `socket_path=` | `test_leaderlog*` | `test_leaderlog_matches_cardano_cli`, `test_leaderlog_stdin_matches_file` |

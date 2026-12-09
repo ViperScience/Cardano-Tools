@@ -36,12 +36,12 @@ import signal
 import socket
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import EllipsisType
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 from .cli_tools import _normalize_network, pool_id_to_hex
 
@@ -556,7 +556,24 @@ class Cncli:
             duration_ms=int(data["durationMs"]),
         )
 
-    def _sync_args(self, host: str, port: int, resolve: bool) -> list[str]:
+    def sync_argv(
+        self,
+        host: str,
+        port: int = 3001,
+        *,
+        resolve: bool = True,
+        service: bool = True,
+    ) -> list[str]:
+        """The full ``cncli sync`` command line, binary first.
+
+        This is exactly what :meth:`sync` (``service=False``, which adds
+        ``--no-service``) and :meth:`start_sync` (``service=True``) run, for
+        callers that supervise cncli themselves. ``resolve`` resolves ``host``
+        in Python first (see :meth:`resolve_host`).
+        """
+        return [self.cli, *self._sync_args(host, port, resolve, service)]
+
+    def _sync_args(self, host: str, port: int, resolve: bool, service: bool = True) -> list[str]:
         if self.shelley_genesis is None:
             raise ValueError("sync needs shelley_genesis (for the genesis hash).")
         args = ["sync", "--host", self.resolve_host(host) if resolve else host,
@@ -565,6 +582,8 @@ class Cncli:
                 "--db", str(self.db)]  # fmt: skip
         if self.use_redb:
             args.append("--use-redb")
+        if not service:
+            args.append("--no-service")
         return args
 
     def sync(
@@ -580,7 +599,7 @@ class Cncli:
         Runs ``cncli sync --no-service``. No timeout by default (a first sync
         takes a long time). Raises CncliError if the sync fails.
         """
-        self._run([*self._sync_args(host, port, resolve), "--no-service"], timeout=timeout)
+        self._run(self._sync_args(host, port, resolve, service=False), timeout=timeout)
 
     def start_sync(
         self,
@@ -589,22 +608,38 @@ class Cncli:
         *,
         resolve: bool = True,
         log_file: PathLike | None = None,
+        stdout: int | IO[bytes] | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> subprocess.Popen[bytes]:
         """Start ``cncli sync`` as a long-running follower and return the process.
 
-        Output goes to ``log_file`` (discarded if None). The caller owns the
-        process: stop it with ``proc.terminate()`` and ``proc.wait()``.
+        Output (stdout and stderr together) goes to ``log_file``, or to
+        ``stdout`` (``subprocess.PIPE`` or an open binary file, passed to
+        :class:`subprocess.Popen` as is), or is discarded if neither is given.
+        Giving both raises ValueError. ``env`` adds to (or overrides) this
+        process's environment for the child, e.g. ``{"NO_COLOR": "1"}``: cncli
+        colours its log even when the output is not a terminal.
+
+        The caller owns the process: stop it with ``proc.terminate()`` and
+        ``proc.wait()``. With ``stdout=subprocess.PIPE``, keep reading
+        ``proc.stdout`` or cncli blocks once the pipe is full.
         """
-        argv = [self.cli, *self._sync_args(host, port, resolve)]
+        if log_file is not None and stdout is not None:
+            raise ValueError("Give log_file or stdout, not both.")
+        argv = self.sync_argv(host, port, resolve=resolve)
         self.logger.debug("CMD: %s", argv)
-        out = open(log_file, "ab") if log_file is not None else subprocess.DEVNULL  # noqa: SIM115
+        child_env = {**os.environ, **env} if env is not None else None
+        if log_file is not None:
+            out: int | IO[bytes] = open(log_file, "ab")  # noqa: SIM115
+        else:
+            out = stdout if stdout is not None else subprocess.DEVNULL
         try:
-            return subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
+            return subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT, env=child_env)
         except OSError as exc:
             raise CncliError(argv, 127, f"Could not run {argv[0]}: {exc}") from exc
         finally:
             if log_file is not None:
-                out.close()  # the child keeps its own descriptor
+                out.close()  # type: ignore[union-attr]  # the child keeps its own descriptor
 
     def status(self) -> None:
         """Raise :class:`CncliDbNotSynced` unless the database is at the tip.
