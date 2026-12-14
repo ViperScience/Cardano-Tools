@@ -1,0 +1,8 @@
+Command failed: query kes-period-info
+Error: bad.cert: TextEnvelope aeson decode error: Unexpected "junk\n", expecting JSON value
+CallStack (from HasCallStack):
+  fromEitherIOCli, called at src/Cardano/CLI/EraBased/Query/Run.hs:363:7 in cardano-cli-11.2.3.0-BwTpBhd2UB15Mdxmvi4AFv:Cardano.CLI.EraBased.Query.Run
+  runQueryKesPeriodInfoCmd, called at src/Cardano/CLI/EraBased/Query/Run.hs:122:39 in cardano-cli-11.2.3.0-BwTpBhd2UB15Mdxmvi4AFv:Cardano.CLI.EraBased.Query.Run
+  runQueryCmds, called at src/Cardano/CLI/Run.hs:72:5 in cardano-cli-11.2.3.0-BwTpBhd2UB15Mdxmvi4AFv:Cardano.CLI.Run
+  runClientCommand, called at app/cardano-cli.hs:58:14 in cardano-cli-11.2.3.0-A3ncXYnhV8eIVJcUXK6WfM-cardano-cli:Main
+

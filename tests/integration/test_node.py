@@ -91,6 +91,31 @@ def test_operational_certificate(cli, genesis, tmp_path):
                                "it", tmp_path)  # fmt: skip
     assert json.loads(Path(cert).read_text())["type"] == "NodeOperationalCertificate"
 
+    # A fresh pool: valid now, no blocks, so the chain has no counter yet.
+    info = cli.kes_period_info(cert)
+    assert info.expired is False
+    assert info.start_kes_period == info.current_kes_period
+    assert info.end_kes_period == info.start_kes_period + info.max_kes_evolutions
+    assert info.node_state_counter is None and info.counter_ok is True
+    assert info.on_disk_counter == 1  # create_block_producing_keys issued number 0
+    assert info.expiry is not None and info.expiry > datetime.now(timezone.utc)
+    assert info.slots_until_expiry is not None and info.slots_until_expiry > 0
+
+    # An opcert whose KES interval ended long ago: a result, not an exception.
+    expired_cert = tmp_path / "expired.cert"
+    start = max(info.current_kes_period - info.max_kes_evolutions - 10, 0)
+    cli._run(["node", "issue-op-cert", "--kes-verification-key-file", tmp_path / "it_kes.vkey",
+              "--cold-signing-key-file", tmp_path / "it_cold.skey",
+              "--operational-certificate-issue-counter-file", tmp_path / "it_cold.counter",
+              "--kes-period", str(start), "--out-file", expired_cert])  # fmt: skip
+    expired = cli.kes_period_info(expired_cert)
+    assert expired.expired is True
+    assert expired.expiry is None and expired.slots_until_expiry is None
+    assert list(cli.working_dir.glob("kes-period-info-*")) == []
+
+    with pytest.raises(NodeCLIError):
+        cli.kes_period_info(tmp_path / "it_kes.vkey")  # not an opcert
+
 
 def test_days_conversions(cli, genesis):
     assert cli.days2slots(1, genesis) > 0

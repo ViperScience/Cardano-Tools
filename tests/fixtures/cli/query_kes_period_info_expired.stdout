@@ -1,0 +1,5 @@
+✗ Node operational certificate at: expired.cert has expired. 
+  Current KES period: 1007
+  Operational certificate's expiry KES period: 969
+✗ No blocks minted so far with the operational certificate at: expired.cert
+  On disk operational certificate counter: 1

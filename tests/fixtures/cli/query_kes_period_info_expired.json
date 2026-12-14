@@ -1,0 +1,11 @@
+{
+    "qKesCurrentKesPeriod": 1007,
+    "qKesEndKesInterval": 969,
+    "qKesKesKeyExpiry": null,
+    "qKesMaxKESEvolutions": 62,
+    "qKesNodeStateOperationalCertificateNumber": null,
+    "qKesOnDiskOperationalCertificateNumber": 1,
+    "qKesRemainingSlotsInKesPeriod": null,
+    "qKesSlotsPerKesPeriod": 129600,
+    "qKesStartKesInterval": 907
+}

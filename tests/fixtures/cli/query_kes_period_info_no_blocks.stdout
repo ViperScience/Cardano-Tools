@@ -1,0 +1,3 @@
+✓ Operational certificate's KES period is within the correct KES period interval
+✗ No blocks minted so far with the operational certificate at: valid.cert
+  On disk operational certificate counter: 0

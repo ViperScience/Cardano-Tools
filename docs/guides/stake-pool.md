@@ -29,6 +29,23 @@ New KES keys plus a new operational certificate; returns the certificate path.
 Copy the KES signing key and the certificate to the block producer and restart
 it.
 
+### Checking the operational certificate
+
+```python
+info = cli.kes_period_info("POOL.cert")
+info.expired  # the opcert's KES period has run out: rotate now
+info.expiry  # UTC datetime it expires (None once expired)
+info.slots_until_expiry  # None once expired
+info.counter_ok  # the chain will accept this opcert's issue number
+info.on_disk_counter, info.node_state_counter  # node_state_counter is None before the first block
+info.current_kes_period, info.start_kes_period, info.end_kes_period
+```
+
+The node's ledger state answers this (`cardano-cli query kes-period-info`). An
+expired opcert or a wrong counter is a result, not an exception;
+`NodeCLIError` means the query itself failed. The issue number is accepted if
+it equals the last one the chain saw or is one more.
+
 ## Metadata
 
 ```python

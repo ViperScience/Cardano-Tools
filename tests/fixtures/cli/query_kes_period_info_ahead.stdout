@@ -1,0 +1,2 @@
+✓ Operational certificate's KES period is within the correct KES period interval
+✓ The operational certificate counter ahead of the node protocol state counter by 1

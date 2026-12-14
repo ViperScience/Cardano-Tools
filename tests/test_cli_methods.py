@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from cardano_tools import NodeCLIError, Tip
+from cardano_tools import KesPeriodInfo, NodeCLIError, Tip
 
-from .conftest import FIXTURES, fixture_text
+from .conftest import FIXTURES, NETWORK, fixture_text
 
 GENESIS = FIXTURES / "preprod-shelley-genesis.json"
 ADDR = fixture_text("address_build").strip()
@@ -761,3 +762,153 @@ def test_get_utxos_real_multiasset_capture(node, fake_cli):
     assert sum(u["Lovelace"] for u in utxos) == sum(v["value"]["lovelace"] for v in raw.values())
     assert len(node.get_utxos(ADDR, filter="Lovelace")) == len(raw) - 1
     assert node.get_utxos(ADDR, filter=asset) == [with_token]
+
+
+# ---- kes-period-info ---------------------------------------------------------------
+def kes_rule(fake_cli, name, **overrides):
+    """Replay a kes-period-info capture: stdout from the fixture, JSON to --out-file."""
+    response = {"fixture": name, "write": {"--out-file": fixture_text(name, "json")}}
+    fake_cli.on("query", "kes-period-info", **{**response, **overrides})
+
+
+def kes_temp_files(working_dir):
+    return list(working_dir.glob("kes-period-info-*"))
+
+
+def test_kes_period_info_counter_ahead(node, fake_cli, working_dir):
+    kes_rule(fake_cli, "query_kes_period_info_ahead")
+    info = node.kes_period_info("op cert/node.cert")
+    assert info == KesPeriodInfo(
+        current_kes_period=1007,
+        start_kes_period=1005,
+        end_kes_period=1067,
+        max_kes_evolutions=62,
+        slots_per_kes_period=129600,
+        on_disk_counter=1,
+        node_state_counter=0,
+        expiry=datetime(2027, 3, 13, 12, tzinfo=timezone.utc),
+        slots_until_expiry=7709794,
+    )
+    assert info.expired is False
+    assert info.counter_ok is True
+    (argv,) = fake_cli.argvs()
+    assert argv[:2] == ["query", "kes-period-info"]
+    assert argv[2:4] == NETWORK
+    assert argv[argv.index("--op-cert-file") + 1] == "op cert/node.cert"
+    assert "--output-json" in argv
+    out_file = Path(argv[argv.index("--out-file") + 1])
+    assert out_file.parent == working_dir and out_file.name.startswith("kes-period-info-")
+    assert kes_temp_files(working_dir) == []
+
+
+def test_kes_period_info_no_blocks_yet(node, fake_cli, working_dir):
+    """Real capture: a new pool; the chain has seen no counter."""
+    kes_rule(fake_cli, "query_kes_period_info_no_blocks")
+    info = node.kes_period_info("node.cert")
+    assert info.node_state_counter is None
+    assert info.on_disk_counter == 0
+    assert info.counter_ok is True
+    assert info.expired is False
+    assert info.start_kes_period == 1007 and info.end_kes_period == 1069
+    assert info.expiry == datetime(2027, 3, 16, 12, tzinfo=timezone.utc)
+    assert info.slots_until_expiry == 7968756
+
+
+def test_kes_period_info_expired_is_a_result(node, fake_cli, working_dir):
+    """Real capture: cardano-cli exits 0 for an expired opcert."""
+    kes_rule(fake_cli, "query_kes_period_info_expired")
+    info = node.kes_period_info("node.cert")
+    assert info.expired is True
+    assert info.expiry is None
+    assert info.slots_until_expiry is None
+    assert (info.current_kes_period, info.end_kes_period) == (1007, 969)
+    assert kes_temp_files(working_dir) == []
+
+
+BASE_KES = json.loads(fixture_text("query_kes_period_info_ahead", "json"))
+
+
+@pytest.mark.parametrize(
+    ("on_disk", "chain", "ok"),
+    [
+        (5, 5, True),
+        (6, 5, True),
+        (7, 5, False),
+        (4, 5, False),
+        (0, None, True),
+        (3, "absent", True),
+    ],
+)
+def test_kes_counter_ok(on_disk, chain, ok):
+    data = {**BASE_KES, "qKesOnDiskOperationalCertificateNumber": on_disk}
+    if chain == "absent":
+        del data["qKesNodeStateOperationalCertificateNumber"]
+    else:
+        data["qKesNodeStateOperationalCertificateNumber"] = chain
+    info = KesPeriodInfo.from_json(data)
+    assert info.counter_ok is ok
+    if chain in (None, "absent"):
+        assert info.node_state_counter is None
+
+
+def test_kes_period_info_missing_required_key():
+    data = dict(BASE_KES)
+    del data["qKesCurrentKesPeriod"]
+    with pytest.raises(NodeCLIError, match="qKesCurrentKesPeriod") as exc:
+        KesPeriodInfo.from_json(data)
+    assert exc.value.returncode is None
+
+
+def test_kes_period_info_optional_keys_absent():
+    data = {
+        k: v
+        for k, v in BASE_KES.items()
+        if k not in ("qKesKesKeyExpiry", "qKesRemainingSlotsInKesPeriod")
+    }
+    info = KesPeriodInfo.from_json(data)
+    assert info.expiry is None and info.slots_until_expiry is None
+
+
+def test_kes_period_info_query_failure(node, fake_cli, working_dir):
+    """Real capture: an unreadable opcert; the out-file is never written."""
+    fake_cli.on("query", "kes-period-info", fixture="query_kes_period_info_bad_cert")
+    with pytest.raises(NodeCLIError, match="TextEnvelope aeson decode error") as exc:
+        node.kes_period_info("bad.cert")
+    assert exc.value.returncode == 1
+    assert kes_temp_files(working_dir) == []
+
+
+def test_kes_period_info_failure_after_writing_removes_file(node, fake_cli, working_dir):
+    kes_rule(fake_cli, "query_kes_period_info_ahead", rc=1, stderr="Error: boom")
+    with pytest.raises(NodeCLIError, match="Error: boom"):
+        node.kes_period_info("node.cert")
+    assert kes_temp_files(working_dir) == []
+
+
+@pytest.mark.parametrize("content", ["not json", "[1, 2]", ""])
+def test_kes_period_info_bad_json(node, fake_cli, working_dir, content):
+    kes_rule(fake_cli, "query_kes_period_info_ahead", write={"--out-file": content})
+    with pytest.raises(NodeCLIError, match="kes-period-info output") as exc:
+        node.kes_period_info("node.cert")
+    assert "kes-period-info" in exc.value.cli_args
+    assert kes_temp_files(working_dir) == []
+
+
+def test_kes_period_info_no_out_file_written(node, fake_cli, working_dir):
+    fake_cli.on("query", "kes-period-info", fixture="query_kes_period_info_ahead")
+    with pytest.raises(NodeCLIError, match="Unparseable kes-period-info output"):
+        node.kes_period_info("node.cert")
+
+
+def test_kes_period_info_ignores_stdout(node, fake_cli, working_dir):
+    """Stdout is check lines only (never JSON); only the out-file is parsed."""
+    kes_rule(fake_cli, "query_kes_period_info_expired", stdout="✗ anything\n  at all\n{ not json")
+    assert node.kes_period_info("node.cert").expired is True
+
+
+def test_kes_period_info_concurrent_calls_use_distinct_files(node, fake_cli):
+    kes_rule(fake_cli, "query_kes_period_info_ahead")
+    node.kes_period_info("a.cert")
+    node.kes_period_info("b.cert")
+    files = [a[a.index("--out-file") + 1] for a in fake_cli.argvs()]
+    assert files[0] != files[1]

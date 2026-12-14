@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.2.0 — 2026-12-14
+
+### Added
+
+- `NodeCLI.kes_period_info(opcert_file) -> KesPeriodInfo` (`cardano-cli query
+  kes-period-info`): whether an operational certificate is valid now, when it
+  expires, and whether the chain accepts its issue counter. `KesPeriodInfo` has
+  the KES periods, counters, `expiry` (UTC), `slots_until_expiry`, and the
+  properties `expired` and `counter_ok`. An expired opcert or a wrong counter
+  is a result, not an exception (cardano-cli exits 0 for them); `NodeCLIError`
+  means the query failed. The JSON is read from a temporary `--out-file` in
+  `working_dir`, which is always deleted, because cardano-cli prints check
+  lines on stdout even with `--output-json`.
+
+Release gate (2026-12-14, preview, transactions enabled): 39 passed, 1 skipped,
+2 expected failures (same as 3.1.0); `test_operational_certificate` now also
+checks `kes_period_info` on a fresh and an expired opcert. Tested versions are
+unchanged from 3.0.0.
+
 ## 3.1.0 — 2026-12-09
 
 ### Added

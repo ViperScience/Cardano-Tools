@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import warnings
@@ -279,6 +280,73 @@ LegacyResult = namedtuple("LegacyResult", "stdout, stderr")
 # --------------------------------------------------------------------------- #
 # NodeCLI
 # --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class KesPeriodInfo:
+    """``cardano-cli query kes-period-info`` for one operational certificate.
+
+    An expired certificate or an issue counter the chain will not accept are
+    results, not errors: check :attr:`expired` and :attr:`counter_ok`.
+    """
+
+    current_kes_period: int
+    start_kes_period: int  # the opcert's first KES period
+    end_kes_period: int  # the first KES period in which the opcert is no longer valid
+    max_kes_evolutions: int
+    slots_per_kes_period: int
+    on_disk_counter: int  # the opcert's issue number
+    node_state_counter: int | None  # the last one the chain saw; None: no blocks yet
+    expiry: datetime | None  # timezone-aware UTC; None once expired
+    #: Slots until the opcert expires (cardano-cli calls it
+    #: ``qKesRemainingSlotsInKesPeriod``, but it is not about the current KES
+    #: period); None once expired.
+    slots_until_expiry: int | None
+
+    @property
+    def expired(self) -> bool:
+        """The opcert is no longer valid (the current KES period is past its interval)."""
+        return self.current_kes_period >= self.end_kes_period
+
+    @property
+    def counter_ok(self) -> bool:
+        """The chain accepts this opcert's issue number.
+
+        It must equal the last number the chain saw, or be one more. True when
+        the chain has not seen any (no blocks yet).
+        """
+        if self.node_state_counter is None:
+            return True
+        return self.on_disk_counter in (self.node_state_counter, self.node_state_counter + 1)
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> KesPeriodInfo:
+        def req(key: str) -> int:
+            if data.get(key) is None:
+                raise NodeCLIError(f"kes-period-info output has no {key}")
+            return int(data[key])
+
+        def opt(key: str) -> int | None:
+            return int(data[key]) if data.get(key) is not None else None
+
+        expiry_text = data.get("qKesKesKeyExpiry")
+        expiry = None
+        if expiry_text is not None:
+            expiry = datetime.fromisoformat(str(expiry_text).replace("Z", "+00:00"))
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            expiry = expiry.astimezone(timezone.utc)
+        return cls(
+            current_kes_period=req("qKesCurrentKesPeriod"),
+            start_kes_period=req("qKesStartKesInterval"),
+            end_kes_period=req("qKesEndKesInterval"),
+            max_kes_evolutions=req("qKesMaxKESEvolutions"),
+            slots_per_kes_period=req("qKesSlotsPerKesPeriod"),
+            on_disk_counter=req("qKesOnDiskOperationalCertificateNumber"),
+            node_state_counter=opt("qKesNodeStateOperationalCertificateNumber"),
+            expiry=expiry,
+            slots_until_expiry=opt("qKesRemainingSlotsInKesPeriod"),
+        )
+
+
 class NodeCLI:
     """Run ``cardano-cli`` commands against one node socket and network.
 
@@ -1292,6 +1360,41 @@ class NodeCLI:
             ["query", "stake-snapshot", *self.network, "--stake-pool-id", pool_id, "--output-json"]
         )
         return StakeSnapshot.from_json(data)
+
+    def kes_period_info(self, opcert_file: PathLike) -> KesPeriodInfo:
+        """Query the node for the opcert's KES validity and issue counter.
+
+        Does not raise for an expired opcert or a counter the chain will not
+        accept: check :attr:`KesPeriodInfo.expired` and
+        :attr:`KesPeriodInfo.counter_ok`. Raises :class:`NodeCLIError` only if the
+        query fails (no socket, unreadable opcert, ...).
+
+        cardano-cli prints its check lines (``✓``/``✗``) on stdout even with
+        ``--output-json`` and exits 0 for an expired opcert, so the JSON is read
+        from a temporary ``--out-file`` in the working directory (always
+        deleted) and stdout is only logged.
+        """
+        out_file = self.working_dir / f"kes-period-info-{secrets.token_hex(8)}.json"
+        try:
+            result = self._run(
+                ["query", "kes-period-info", *self.network, "--op-cert-file", opcert_file,
+                 "--output-json", "--out-file", out_file]
+            )  # fmt: skip
+            if result.stdout:
+                self.logger.debug("kes-period-info: %s", result.stdout)
+            try:
+                data = json.loads(out_file.read_text())
+            except (OSError, json.JSONDecodeError) as exc:
+                raise NodeCLIError(
+                    result.args, result.returncode, f"Unparseable kes-period-info output: {exc}"
+                ) from exc
+            if not isinstance(data, dict):
+                raise NodeCLIError(
+                    result.args, result.returncode, f"Unexpected kes-period-info output: {data!r}"
+                )
+            return KesPeriodInfo.from_json(data)
+        finally:
+            out_file.unlink(missing_ok=True)
 
     def get_stake_pool_id(self, cold_vkey: PathLike) -> str:
         """Return the bech32 stake pool ID for a cold verification key."""
